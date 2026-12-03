@@ -18,12 +18,16 @@ mod mumble;
 pub(crate) mod protos;
 mod rachni;
 pub mod slack;
+mod supervisor;
+#[cfg(test)]
+mod test_support;
 
 use crate::discord::Discord;
 use crate::irc::{IRC, ThreadContextRepeat, ThreadFallbackStyle, ThreadPresentationMode};
 use crate::mumble::Mumble;
 use crate::rachni::Rachni;
 use crate::slack::Slack;
+use crate::supervisor::{spawn_supervised, BackoffPolicy};
 
 pub use crate::slack::objects;
 
@@ -486,26 +490,33 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 bot_token,
                 channel_mapping,
             } => {
-                let mut instance = Slack::new(
-                    transport_id,
-                    &bus_map,
-                    pipo_id.clone(),
-                    db_pool.clone(),
-                    token.to_string(),
-                    bot_token.to_string(),
-                    &channel_mapping,
-                )
-                .await?;
-                let handle = tokio::spawn(async move {
-                    match instance.connect().await {
-                        Ok(_) => eprintln!("Slack::connect() exited Ok"),
-                        Err(e) => {
-                            eprintln!(
-                                "Slack::connect() exited with Error: \
-                       {:#}",
-                                e
-                            );
-                        }
+                // Each attempt builds a brand-new Slack instance, so a restart
+                // starts from clean sockets, caches and bus subscriptions.
+                let bus_map = bus_map.clone();
+                let pipo_id = pipo_id.clone();
+                let db_pool = db_pool.clone();
+                let token = token.clone();
+                let bot_token = bot_token.clone();
+                let channel_mapping = channel_mapping.clone();
+                let handle = spawn_supervised("Slack", BackoffPolicy::default(), move || {
+                    let bus_map = bus_map.clone();
+                    let pipo_id = pipo_id.clone();
+                    let db_pool = db_pool.clone();
+                    let token = token.clone();
+                    let bot_token = bot_token.clone();
+                    let channel_mapping = channel_mapping.clone();
+                    async move {
+                        let mut instance = Slack::new(
+                            transport_id,
+                            &bus_map,
+                            pipo_id,
+                            db_pool,
+                            token.to_string(),
+                            bot_token.to_string(),
+                            &channel_mapping,
+                        )
+                        .await?;
+                        instance.connect().await
                     }
                 });
                 all_transport_tasks.push(handle);
@@ -559,27 +570,33 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 interval,
                 buses,
             } => {
-                let instance = Rachni::new(
-                    transport_id,
-                    &bus_map,
-                    &server,
-                    &api_key,
-                    *interval,
-                    &buses,
-                    db_pool.clone(),
-                    pipo_id.clone(),
-                )
-                .await?;
-                let handle = tokio::spawn(async move {
-                    match instance.run().await {
-                        Ok(_) => eprintln!("Rachni::run() exited Ok"),
-                        Err(e) => {
-                            eprintln!(
-                                "Rachni::run() exited with Error: \
-                       {:#}",
-                                e
-                            );
-                        }
+                let bus_map = bus_map.clone();
+                let pipo_id = pipo_id.clone();
+                let db_pool = db_pool.clone();
+                let server = server.clone();
+                let api_key = api_key.clone();
+                let interval = *interval;
+                let buses = buses.clone();
+                let handle = spawn_supervised("Rachni", BackoffPolicy::default(), move || {
+                    let bus_map = bus_map.clone();
+                    let pipo_id = pipo_id.clone();
+                    let db_pool = db_pool.clone();
+                    let server = server.clone();
+                    let api_key = api_key.clone();
+                    let buses = buses.clone();
+                    async move {
+                        let instance = Rachni::new(
+                            transport_id,
+                            &bus_map,
+                            &server,
+                            &api_key,
+                            interval,
+                            &buses,
+                            db_pool,
+                            pipo_id,
+                        )
+                        .await?;
+                        instance.run().await
                     }
                 });
                 all_transport_tasks.push(handle);

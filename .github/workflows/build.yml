@@ -95,6 +95,43 @@ jobs:
           name: pipo-${{ steps.sanitize_ref.outputs.safe_ref }}-${{ github.sha }}
           path: target/debug/pipo
 
+  transport-recovery:
+    # Exercises the transport supervisor (src/supervisor.rs) and the Slack and
+    # Rachni transports against synthetic servers that fail in scripted ways:
+    # HTTP 5xx, garbage bodies, dropped/hung connections, websocket closes,
+    # silent half-open sockets, Slack disconnect envelopes, panics.
+    # The same tests also run in the `build` job; this job repeats them to
+    # flush out timing flakiness and keeps the supervisor logs for debugging.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: install_deps
+        run: sudo apt install -y protobuf-compiler libsqlite3-dev libssl-dev
+
+      - name: build tests
+        run: cargo test --locked --no-run
+
+      - name: run recovery tests repeatedly
+        run: |
+          set -o pipefail
+          mkdir -p recovery-logs
+          for i in 1 2 3 4 5; do
+            echo "::group::recovery run $i"
+            cargo test --locked --lib -- --nocapture --test-threads=4 \
+              supervisor:: rachni::tests slack::recovery_tests \
+              2>&1 | tee "recovery-logs/run-$i.log"
+            echo "::endgroup::"
+          done
+
+      - name: upload recovery logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-recovery-logs
+          path: recovery-logs/
+
   release:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -195,7 +232,7 @@ jobs:
   # after tests and the Debian 12 build both passed.
   publish:
     runs-on: ubuntu-latest
-    needs: [build, release-debian12, systemd-deploy-test]
+    needs: [build, transport-recovery, release-debian12, systemd-deploy-test]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     permissions:
       contents: write
