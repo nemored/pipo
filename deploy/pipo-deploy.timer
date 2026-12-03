@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll for new pipo releases
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
