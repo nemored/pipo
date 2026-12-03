@@ -124,15 +124,26 @@ jobs:
           name: pipo-x86_64-debian12
           path: pipo-debian12-x86_64.tar.gz
 
-  # Exercises deploy/ against a real systemd (ubuntu runners boot with it):
-  # installs the units, then deploys fake builds to check start, upgrade,
-  # sandboxing, rollback of a crashing build, and the sudo restriction.
+  # Exercises deploy/ against a real Debian 12 systemd (GitHub has no Debian
+  # runners, so run Debian 12 with systemd as PID 1 in a privileged container
+  # on the Ubuntu runner). Installs the units with the real apt packages, then
+  # deploys fake builds to check start, upgrade, sandboxing, rollback of a
+  # crashing build, and the sudo restriction.
   systemd-deploy-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v3
-      - name: Test deploy units under real systemd
-        run: sudo ./deploy/ci-test.sh
+      - name: Build Debian 12 + systemd image
+        run: docker build -t pipo-debian12-systemd -f deploy/ci/Dockerfile.debian12-systemd deploy/ci
+      - name: Boot it
+        run: |
+          docker run -d --name pipo-sd --privileged --cgroupns=host \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+            -v "$PWD":/src:ro pipo-debian12-systemd
+          # "degraded" is fine in a container; we only need systemd up.
+          docker exec pipo-sd systemctl is-system-running --wait || true
+      - name: Test deploy units under real Debian 12 systemd
+        run: docker exec -e PIPO_SKIP_APT= pipo-sd /src/deploy/ci-test.sh
 
   # Publishes the Debian 12 build to the rolling "deploy" release, which the
   # production host polls (deploy/pipo-deploy.sh). Only runs for main, and only

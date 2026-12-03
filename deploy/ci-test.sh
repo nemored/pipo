@@ -18,7 +18,11 @@ fail() { echo "FAIL - $*" >&2; exit 1; }
 check() { local d=$1; shift; if "$@"; then ok "$d"; else fail "$d"; fi; }
 
 # ---- install the real units -------------------------------------------------
-PIPO_SKIP_APT=1 "$SRC/install.sh" >/dev/null
+# Default to skipping apt (fake binary needs no libs); CI passes PIPO_SKIP_APT= to
+# exercise the real package install on Debian 12.
+export PIPO_SKIP_APT="${PIPO_SKIP_APT-1}"
+echo "host: $(. /etc/os-release; echo "$PRETTY_NAME"), $(systemctl --version | head -1)"
+"$SRC/install.sh" >/dev/null
 H=$(getent passwd pipo | cut -d: -f6)
 systemctl stop pipo-deploy.timer   # we drive deploys by hand; avoid racing the timer
 install -d -m 0755 "$FEED"
