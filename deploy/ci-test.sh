@@ -121,7 +121,7 @@ if [ -n "${PIPO_REAL_TARBALL:-}" ]; then
     cat >"$H/etc/config.json" <<'JSON'
 {"buses":[{"id":"main"}],
  "transports":[{"transport":"IRC","nickname":"pipo-ci","server":"127.0.0.1:6667",
-                "use_tls":false,"img_root":"http://localhost/","channel_mapping":{"#ci":"main"}}]}
+                "use_tls":false,"img_root":"unused","channel_mapping":{"#ci":"main"}}]}
 JSON
     chown pipo:pipo "$H/etc/config.json"; chmod 600 "$H/etc/config.json"
     real=$(tar -xzOf "$PIPO_REAL_TARBALL" pipo/VERSION)
