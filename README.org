@@ -63,3 +63,17 @@ IRC user commands for thread replies:
 - =/threadhelp= (and =/help=): shows reply syntax examples.
 - Reply syntax: =>>TOKEN message= or =/reply TOKEN message=.
 - First-seen fallback context in =first_seen= mode includes a one-time hint like =reply with: >>K7F2 <message>=.
+
+
+** Continuous deployment (Debian 12, no systemd/containers, 1 core / 2 GiB)
+Nothing is compiled on the host. CI (=.github/workflows/build.yml=) builds on =debian:12= with the baseline x86-64 target (safe for Nehalem-class CPUs), and after tests pass on =main= publishes =pipo-debian12-x86_64.tar.gz= plus a =.sha256= to the rolling GitHub release =deploy=.
+
+On the host, =deploy/pipo-deploy.sh= (cron, every 5 min) polls the tiny checksum file; on change it downloads and verifies the tarball, flips =~pipo/current=, and restarts pipo via =deploy/pipo-supervisor.sh= (a small restart-with-backoff loop). A build that crash-loops within 30 s is rolled back automatically and not retried. Only 2 releases are kept and the log is capped at 10 MiB.
+
+#+BEGIN_SRC bash
+sudo ./deploy/install.sh    # once: user, libssl3/libsqlite3-0, cron entries
+# put config at ~pipo/etc/config.json, then:
+sudo -u pipo PIPO_HOME=/home/pipo /home/pipo/bin/pipo-deploy.sh
+#+END_SRC
+
+Logs: =~pipo/log/pipo.log=. Stop: =kill -TERM $(cat ~pipo/state/supervisor.pid)=.
