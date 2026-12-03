@@ -1,0 +1,30 @@
+[Unit]
+Description=Pipo chat bridge
+Wants=network-online.target
+After=network-online.target
+# Don't fail noisily before the first deploy has installed a binary.
+ConditionPathExists=@HOME@/current/pipo
+
+[Service]
+User=pipo
+Group=pipo
+ExecStart=@HOME@/current/pipo @HOME@/etc/config.json @HOME@/state/pipo.sqlite3
+# pipo exits 0 even on fatal errors, so restart unconditionally.
+Restart=always
+RestartSec=10
+# Sized for a 2 GiB host: throttle first, kill before the OOM killer picks for us.
+MemoryHigh=1400M
+MemoryMax=1700M
+Nice=0
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@HOME@/state
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

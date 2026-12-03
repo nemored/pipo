@@ -63,3 +63,6 @@ IRC user commands for thread replies:
 - =/threadhelp= (and =/help=): shows reply syntax examples.
 - Reply syntax: =>>TOKEN message= or =/reply TOKEN message=.
 - First-seen fallback context in =first_seen= mode includes a one-time hint like =reply with: >>K7F2 <message>=.
+
+** Continuous deployment
+CI builds a release binary on every push to =main= and, once tests pass, publishes it as a release asset. The =deploy/= directory holds a pull-based deployment for a single Linux host: a script that polls for new builds, verifies and installs them, and rolls back a build that fails to stay up, plus systemd units to run it. See the comments at the top of the files in =deploy/= for setup and details.

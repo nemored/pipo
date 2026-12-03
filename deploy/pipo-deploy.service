@@ -1,0 +1,13 @@
+[Unit]
+Description=Check for and install a new pipo release
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pipo
+Group=pipo
+Environment=PIPO_HOME=@HOME@
+ExecStart=@HOME@/bin/pipo-deploy.sh
+# Stay out of the bot's way on a single core.
+Nice=10
+IOSchedulingClass=idle
