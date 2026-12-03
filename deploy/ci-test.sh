@@ -31,8 +31,14 @@ printf '[Service]\nEnvironment=PIPO_BASE_URL=file://%s\nEnvironment=PIPO_HEALTH_
     >/etc/systemd/system/pipo-deploy.service.d/ci.conf
 systemctl daemon-reload
 
-check "units pass systemd-analyze verify" \
-    systemd-analyze verify /etc/systemd/system/pipo.service /etc/systemd/system/pipo-deploy.service /etc/systemd/system/pipo-deploy.timer
+# Before the first deploy there is no binary yet, so verify's "not executable: No
+# such file" for pipo.service is expected (ConditionPathExists covers it). Anything
+# else it prints is a real problem.
+verify_out=$(systemd-analyze verify /etc/systemd/system/pipo.service /etc/systemd/system/pipo-deploy.service \
+    /etc/systemd/system/pipo-deploy.timer 2>&1 || true)
+verify_rest=$(printf '%s\n' "$verify_out" | grep -v 'is not executable: No such file or directory' || true)
+[ -z "$verify_rest" ] || echo "$verify_rest" >&2
+check "units pass systemd-analyze verify (ignoring the pre-deploy missing binary)" test -z "$verify_rest"
 check "pipo.service enabled" systemctl is-enabled --quiet pipo.service
 systemctl start pipo.service || true   # skipped (not failed) while ConditionPathExists is unmet
 check "pipo.service does not run before any release exists" \
