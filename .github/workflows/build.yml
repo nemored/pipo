@@ -6,10 +6,40 @@ on:
       - 'main'
       - 'feature/**'
       - 'hotfix-artifacts'
+    # Skip CI for changes that cannot affect the build or the deploy tooling.
+    # (deploy/** is deliberately NOT ignored: the systemd test covers it.)
+    paths-ignore:
+      - '**.md'
+      - '**.org'
+      - 'docs/**'
+      - 'parser/**'        # standalone crates, not built or depended on by CI
+      - 'pipo_cgi/**'
+      - 'Dockerfile'       # local/dev tooling, unused by CI
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'Vagrantfile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/dependabot.yml'
   pull_request:
     branches:
       - 'main'
       - 'feature/**'
+    # Skip CI for changes that cannot affect the build or the deploy tooling.
+    # (deploy/** is deliberately NOT ignored: the systemd test covers it.)
+    paths-ignore:
+      - '**.md'
+      - '**.org'
+      - 'docs/**'
+      - 'parser/**'        # standalone crates, not built or depended on by CI
+      - 'pipo_cgi/**'
+      - 'Dockerfile'       # local/dev tooling, unused by CI
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'Vagrantfile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/dependabot.yml'
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
