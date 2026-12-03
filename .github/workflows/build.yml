@@ -146,10 +146,17 @@ jobs:
           docker run -d --name pipo-sd --privileged --cgroupns=host \
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
             -v "$PWD":/src:ro -v "$PWD/artifact":/artifact:ro pipo-debian12-systemd
-          # "degraded" is fine in a container; we only need systemd up.
-          docker exec pipo-sd systemctl is-system-running --wait || true
+          # Wait for systemd to come up; "degraded" is fine in a container.
+          for i in $(seq 60); do
+            state=$(docker exec pipo-sd systemctl is-system-running 2>/dev/null || true)
+            case "$state" in running|degraded) break ;; esac
+            sleep 1
+          done
+          echo "systemd state: $state"
+          case "$state" in running|degraded) ;; *) docker logs pipo-sd | tail -50; exit 1 ;; esac
       - name: Test deploy units under real Debian 12 systemd
-        run: docker exec -e PIPO_SKIP_APT= \
+        run: |
+          docker exec -e PIPO_SKIP_APT= \
             -e PIPO_REAL_TARBALL=/artifact/pipo-debian12-x86_64.tar.gz \
             pipo-sd /src/deploy/ci-test.sh
 
