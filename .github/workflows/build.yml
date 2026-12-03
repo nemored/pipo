@@ -232,7 +232,7 @@ jobs:
   # after tests and the Debian 12 build both passed.
   publish:
     runs-on: ubuntu-latest
-    needs: [build, release-debian12, systemd-deploy-test]
+    needs: [build, transport-recovery, release-debian12, systemd-deploy-test]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     permissions:
       contents: write
