@@ -6,7 +6,7 @@ set -eu
 SRC=$(cd "$(dirname "$0")" && pwd)
 
 # PIPO_SKIP_APT=1 is for CI, where the runtime libs are irrelevant (fake binary).
-[ -n "${PIPO_SKIP_APT:-}" ] || apt-get install -y --no-install-recommends curl ca-certificates sudo util-linux libssl3 libsqlite3-0
+[ -n "${PIPO_SKIP_APT:-}" ] || { apt-get update -qq && apt-get install -y --no-install-recommends curl ca-certificates sudo util-linux libssl3 libsqlite3-0 ; }
 id pipo >/dev/null 2>&1 || useradd --system --create-home --shell /bin/bash pipo
 H=$(getent passwd pipo | cut -d: -f6)
 install -d -o pipo -g pipo -m 0755 "$H/bin" "$H/releases"
