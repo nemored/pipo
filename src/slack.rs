@@ -19,18 +19,27 @@ use reqwest::{
 };
 use rusqlite::params;
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::broadcast};
+use tokio::{net::TcpStream, sync::broadcast, time::Duration};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use tokio_tungstenite::*;
 
 use crate::{Message, ThreadRef};
 
 pub mod objects;
+#[cfg(test)]
+mod recovery_tests;
 use objects::{Message as SlackMessage, *};
 //mod parse;
 //use parse::*;
 
 const TRANSPORT_NAME: &'static str = "Slack";
+const DEFAULT_API_BASE: &str = "https://slack.com/api";
+/// Slack pings Socket Mode connections regularly; if we hear nothing at all
+/// (not even a ping) for this long the connection is presumed dead, which
+/// happens with half-open TCP connections that never report an error.
+const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Slack {
     transport_id: usize,
@@ -46,6 +55,8 @@ pub(crate) struct Slack {
     users: HashMap<String, User>,
     thread_metadata_cache: HashMap<String, SlackThreadMetadata>,
     seen_event_ids: VecDeque<String>,
+    api_base: String,
+    ws_idle_timeout: Duration,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,7 +96,10 @@ impl Slack {
 
         Ok(Slack {
             transport_id,
-            http: HttpClient::new(),
+            http: HttpClient::builder()
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .timeout(HTTP_TIMEOUT)
+                .build()?,
             websocket: WebSocket {
                 endpoint: None,
                 ws_sink: None,
@@ -102,7 +116,25 @@ impl Slack {
             users: HashMap::new(),
             thread_metadata_cache: HashMap::new(),
             seen_event_ids: VecDeque::with_capacity(50),
+            api_base: DEFAULT_API_BASE.to_string(),
+            ws_idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
         })
+    }
+
+    fn api_url(&self, method: &str) -> String {
+        format!("{}/{}", self.api_base.trim_end_matches('/'), method)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ws_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.ws_idle_timeout = timeout;
+        self
     }
 
     pub async fn connect(&mut self) -> anyhow::Result<()> {
@@ -117,7 +149,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/conversations.list")
+            .request(Method::POST, self.api_url("conversations.list"))
             .headers(headers)
             .send()
             .await?;
@@ -127,9 +159,14 @@ impl Slack {
             return Err(anyhow!("{:?}", json));
         }
 
-        for channel in json["channels"].as_array().unwrap().iter() {
-            let name = format!("#{}", channel.get("name").unwrap().as_str().unwrap());
-            let id = channel.get("id").unwrap().as_str().unwrap().to_string();
+        let channels = json["channels"]
+            .as_array()
+            .ok_or_else(|| anyhow!("conversations.list response has no channels: {:?}", json))?;
+        for channel in channels.iter() {
+            let (name, id) = match (channel["name"].as_str(), channel["id"].as_str()) {
+                (Some(name), Some(id)) => (format!("#{}", name), id.to_string()),
+                _ => return Err(anyhow!("malformed channel in conversations.list: {:?}", channel)),
+            };
             self.channel_map.insert(name.clone(), id.clone());
             self.id_map.insert(id, name);
         }
@@ -145,11 +182,22 @@ impl Slack {
 
         self.get_users_list().await?;
 
+        let idle = tokio::time::sleep(self.ws_idle_timeout);
+        tokio::pin!(idle);
+
         loop {
             tokio::select! {
             Some((channel, message))
                 = StreamExt::next(&mut input_buses) => {
-                let message = message.unwrap();
+                let message = match message {
+                    Ok(message) => message,
+                    Err(e) => {
+                        // The bus overflowed because we fell behind; the
+                        // skipped messages are gone, but we're still healthy.
+                        eprintln!("Slack: bus receiver for {} lagged: {}", channel, e);
+                        continue;
+                    }
+                };
                 match message {
                     Message::Action {
                     sender,
@@ -329,6 +377,8 @@ impl Slack {
                 // eprintln!("WS Message: {:?}", message);
                 match message {
                     Some((cid, Ok(message))) => {
+                    idle.as_mut().reset(tokio::time::Instant::now()
+                                        + self.ws_idle_timeout);
                     if message.is_text() {
                         // eprintln!("<- Slack: {:?}", message);
                         let response: Response
@@ -348,20 +398,22 @@ impl Slack {
                         }
                     }
                     },
-                    Some((cid, Err(e))) => {
-                    eprintln!("WebSocket error: {:#}", e);
-                    if let Some(s) = self.websocket.ws_stream
-                        .remove(&cid) {
-                        s.reunite(self.websocket.ws_sink.take()
-                              .unwrap()).unwrap()
-                            .close(None).await
-                            .unwrap_or_else(|_| ());
-                        }
-                    self.connect_websocket().await?;
+                    Some((_cid, Err(e))) => {
+                        // Let the supervisor tear everything down and start
+                        // over with a fresh session.
+                        return Err(anyhow::Error::new(e)
+                            .context("Slack websocket error"));
                     },
-                    None => return Ok(()),
+                    None => return Err(anyhow!(
+                        "Slack websocket closed and no connections remain")),
                 }
                 }
+            _ = &mut idle => {
+                return Err(anyhow!(
+                    "no data (not even a ping) from the Slack websocket \
+                     for {:?}; connection presumed dead",
+                    self.ws_idle_timeout));
+            }
             else => { break }
             }
             match self.websocket.ws_sink.as_mut() {
@@ -387,7 +439,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/apps.connections.open")
+            .request(Method::POST, self.api_url("apps.connections.open"))
             .headers(headers)
             .send()
             .await?;
@@ -398,15 +450,22 @@ impl Slack {
 
         let url = format!(
             "{}{}",
-            json["url"].as_str().unwrap(),
+            json["url"]
+                .as_str()
+                .ok_or_else(|| anyhow!("apps.connections.open response has no url: {:?}", json))?,
             "&debug_reconnects=false"
         );
 
         // eprintln!("WS URL: {}", url);
 
-        self.websocket.endpoint = Some(reqwest::Url::parse(&url).unwrap());
+        self.websocket.endpoint = Some(reqwest::Url::parse(&url)?);
 
-        let (ws, _) = connect_async(self.websocket.endpoint.as_ref().unwrap().to_string()).await?;
+        let (ws, _) = tokio::time::timeout(
+            HTTP_TIMEOUT,
+            connect_async(self.websocket.endpoint.as_ref().unwrap().to_string()),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to the Slack websocket"))??;
 
         let (sink, stream) = ws.split();
         self.websocket.ws_sink = Some(sink);
@@ -477,7 +536,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/reactions.add")
+            .request(Method::POST, self.api_url("reactions.add"))
             .headers(headers)
             .body(body)
             .send()
@@ -518,7 +577,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/chat.delete")
+            .request(Method::POST, self.api_url("chat.delete"))
             .headers(headers)
             .body(body)
             .send()
@@ -559,7 +618,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/pins.add")
+            .request(Method::POST, self.api_url("pins.add"))
             .headers(headers)
             .body(body)
             .send()
@@ -602,7 +661,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/pins.remove")
+            .request(Method::POST, self.api_url("pins.remove"))
             .headers(headers)
             .body(body)
             .send()
@@ -795,7 +854,7 @@ impl Slack {
             );
 
             self.http
-                .request(Method::POST, "https://slack.com/api/chat.postEphemeral")
+                .request(Method::POST, self.api_url("chat.postEphemeral"))
                 .body(body)
                 .send()
                 .await?;
@@ -903,7 +962,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/chat.postMessage")
+            .request(Method::POST, self.api_url("chat.postMessage"))
             .headers(headers)
             .body(body)
             .send()
@@ -958,7 +1017,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/reactions.remove")
+            .request(Method::POST, self.api_url("reactions.remove"))
             .headers(headers)
             .body(body)
             .send()
@@ -1010,7 +1069,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/chat.update")
+            .request(Method::POST, self.api_url("chat.update"))
             .headers(headers)
             .body(body)
             .send()
@@ -1111,7 +1170,7 @@ impl Slack {
                 );
 
                 let url = reqwest::Url::parse_with_params(
-                    "https://slack.com/api/users.profile.get",
+                    &self.api_url("users.profile.get"),
                     &[("user", user.as_str())],
                 )?;
 
@@ -1168,7 +1227,7 @@ impl Slack {
                 query.push(("cursor", cursor.as_str()));
             }
 
-            let url = reqwest::Url::parse_with_params("https://slack.com/api/users.list", &query)?;
+            let url = reqwest::Url::parse_with_params(&self.api_url("users.list"), &query)?;
 
             let users_list: UsersList = serde_json::from_str(
                 self.http
@@ -1219,15 +1278,15 @@ impl Slack {
             } => match reason.as_str() {
                 "link_disabled" => Err(anyhow!("Socket Mode disabled")),
                 "warning" | "refresh_requested" => {
-                    let mut prev_sock = self
-                        .websocket
-                        .ws_stream
-                        .remove(&cid)
-                        .unwrap()
-                        .reunite(self.websocket.ws_sink.take().unwrap())
-                        .unwrap();
+                    let prev_stream = self.websocket.ws_stream.remove(&cid);
+                    let prev_sink = self.websocket.ws_sink.take();
                     self.connect_websocket().await?;
-                    prev_sock.close(None).await?;
+                    if let (Some(stream), Some(sink)) = (prev_stream, prev_sink) {
+                        if let Ok(mut prev_sock) = stream.reunite(sink) {
+                            // Best effort: the old socket is being retired.
+                            let _ = prev_sock.close(None).await;
+                        }
+                    }
                     Ok(())
                 }
                 _ => Ok(()),
@@ -2446,7 +2505,7 @@ impl Slack {
 
         let response = self
             .http
-            .request(Method::POST, "https://slack.com/api/files.sharedPublicURL")
+            .request(Method::POST, self.api_url("files.sharedPublicURL"))
             .headers(headers)
             .body(body)
             .send()
@@ -2651,7 +2710,7 @@ impl Slack {
         );
 
         let url = reqwest::Url::parse_with_params(
-            "https://slack.com/api/conversations.history",
+            &self.api_url("conversations.history"),
             &[
                 ("channel", channel),
                 ("inclusive", "true"),
@@ -2699,7 +2758,7 @@ impl Slack {
         );
 
         let url =
-            reqwest::Url::parse_with_params("https://slack.com/api/users.info", &[("user", user)])?;
+            reqwest::Url::parse_with_params(&self.api_url("users.info"), &[("user", user)])?;
 
         let response = self
             .http

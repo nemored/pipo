@@ -66,3 +66,10 @@ IRC user commands for thread replies:
 
 ** Continuous deployment
 CI builds a release binary on every push to =main= and, once tests pass, publishes it as a release asset. The =deploy/= directory holds a pull-based deployment for a single Linux host: a script that polls for new builds, verifies and installs them, and rolls back a build that fails to stay up, plus systemd units to run it. See the comments at the top of the files in =deploy/= for setup and details.
+
+** Transport supervision
+Slack and Rachni run under a supervisor (=src/supervisor.rs=). When a transport returns an error, panics, or returns at all, it is rebuilt from scratch and restarted after an exponential, jittered backoff (1s doubling to a 5 minute cap). The backoff resets once an attempt has stayed up for 60s. Every restart logs the attempt number, uptime, error chain (or panic message), failure count and next delay to stderr, prefixed =supervisor[<name>]=.
+- Messages published on a bus while a transport is down are not replayed.
+- Slack additionally treats 3 minutes of websocket silence (no frames, not even pings) as a dead connection.
+- Discord, IRC and Mumble are not yet supervised.
+- Tests: =cargo test supervisor:: rachni::tests slack::recovery_tests=. They run against in-process fake HTTP/websocket servers (=src/test_support.rs=) and also run in the =transport-recovery= CI job.
