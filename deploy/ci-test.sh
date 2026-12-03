@@ -104,4 +104,34 @@ publish v4 good; deploy
 check "fixed build deploys: current -> v4"  test "$(cur)" = v4
 check "release pruning keeps at most 2" test "$(ls -1 "$H/releases" | wc -l)" -le 2
 
+# ---- 7. the real Debian 12 build (optional) --------------------------------
+# PIPO_REAL_TARBALL=/path/to/pipo-debian12-x86_64.tar.gz exercises the actual
+# binary: its shared libraries resolve, it starts under the sandbox and creates
+# its SQLite db. pipo exits as soon as it has no live transport, so give it an
+# IRC transport pointed at a local listener that just holds connections open.
+if [ -n "${PIPO_REAL_TARBALL:-}" ]; then
+    command -v nc >/dev/null || fail "netcat missing (needed for the fake IRC listener)"
+    systemd-run --quiet --unit=fake-irc nc -dlk 127.0.0.1 6667
+    cat >"$H/etc/config.json" <<'JSON'
+{"buses":[{"id":"main"}],
+ "transports":[{"transport":"IRC","nickname":"pipo-ci","server":"127.0.0.1:6667",
+                "use_tls":false,"img_root":"http://localhost/","channel_mapping":{"#ci":"main"}}]}
+JSON
+    chown pipo:pipo "$H/etc/config.json"; chmod 600 "$H/etc/config.json"
+    real=$(tar -xzOf "$PIPO_REAL_TARBALL" pipo/VERSION)
+    cp "$PIPO_REAL_TARBALL" "$FEED/$ASSET"
+    (cd "$FEED" && sha256sum "$ASSET" >"$ASSET.sha256"); chmod -R a+rX "$FEED"
+    deploy
+    check "real build: current -> its commit ($real)"  test "$(cur)" = "$real"
+    check "real build: pipo.service is active"         systemctl is-active --quiet pipo.service
+    pid=$(systemctl show -p MainPID --value pipo.service)
+    check "real build: main process is the deployed binary" \
+        test "$(readlink -f /proc/$pid/exe)" = "$(readlink -f "$H/current/pipo")"
+    check "real build: all shared libraries resolve" \
+        bash -c '! ldd "$0" | grep -q "not found"' "$H/current/pipo"
+    check "real build: created its SQLite db inside the sandbox" test -s "$H/state/pipo.sqlite3"
+    check "real build: db is owned by pipo" test "$(stat -c %U "$H/state/pipo.sqlite3")" = pipo
+    systemctl stop fake-irc
+fi
+
 echo "all $pass checks passed"

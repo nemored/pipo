@@ -2,7 +2,7 @@
 # Docker is only a stand-in for a Debian 12 VM here; it is not how pipo is deployed.
 FROM debian:12
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends systemd systemd-sysv sudo curl ca-certificates util-linux \
+    && apt-get install -y --no-install-recommends systemd systemd-sysv sudo curl ca-certificates util-linux netcat-openbsd \
     && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]

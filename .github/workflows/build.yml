@@ -87,11 +87,11 @@ jobs:
           path: target/x86_64-unknown-linux-gnu/release/pipo
 
 
+  # Runs on PRs too: systemd-deploy-test deploys this exact artifact.
   release-debian12:
     runs-on: ubuntu-latest
     container:
       image: debian:12
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/'))
     steps:
       - uses: actions/checkout@v3
 
@@ -128,22 +128,30 @@ jobs:
   # runners, so run Debian 12 with systemd as PID 1 in a privileged container
   # on the Ubuntu runner). Installs the units with the real apt packages, then
   # deploys fake builds to check start, upgrade, sandboxing, rollback of a
-  # crashing build, and the sudo restriction.
+  # crashing build, and the sudo restriction, then deploys the real
+  # release-debian12 binary on top.
   systemd-deploy-test:
     runs-on: ubuntu-latest
+    needs: release-debian12
     steps:
       - uses: actions/checkout@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: pipo-x86_64-debian12
+          path: artifact
       - name: Build Debian 12 + systemd image
         run: docker build -t pipo-debian12-systemd -f deploy/ci/Dockerfile.debian12-systemd deploy/ci
       - name: Boot it
         run: |
           docker run -d --name pipo-sd --privileged --cgroupns=host \
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
-            -v "$PWD":/src:ro pipo-debian12-systemd
+            -v "$PWD":/src:ro -v "$PWD/artifact":/artifact:ro pipo-debian12-systemd
           # "degraded" is fine in a container; we only need systemd up.
           docker exec pipo-sd systemctl is-system-running --wait || true
       - name: Test deploy units under real Debian 12 systemd
-        run: docker exec -e PIPO_SKIP_APT= pipo-sd /src/deploy/ci-test.sh
+        run: docker exec -e PIPO_SKIP_APT= \
+            -e PIPO_REAL_TARBALL=/artifact/pipo-debian12-x86_64.tar.gz \
+            pipo-sd /src/deploy/ci-test.sh
 
   # Publishes the Debian 12 build to the rolling "deploy" release, which the
   # production host polls (deploy/pipo-deploy.sh). Only runs for main, and only
