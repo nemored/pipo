@@ -68,7 +68,7 @@ BIN
     (cd "$FEED" && sha256sum "$ASSET" >"$ASSET.sha256"); chmod -R a+rX "$FEED"; rm -rf "$w"
 }
 deploy()  { systemctl start pipo-deploy.service; }   # oneshot: blocks until done
-running() { basename "$(cat "$H/state/last_start")"; }
+running() { basename "$(dirname "$(cat "$H/state/last_start")")"; }   # releases/<ver>/pipo -> <ver>
 cur()     { basename "$(readlink "$H/current")"; }
 
 # ---- 1. first deploy --------------------------------------------------------
