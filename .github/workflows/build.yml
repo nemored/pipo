@@ -124,12 +124,22 @@ jobs:
           name: pipo-x86_64-debian12
           path: pipo-debian12-x86_64.tar.gz
 
+  # Exercises deploy/ against a real systemd (ubuntu runners boot with it):
+  # installs the units, then deploys fake builds to check start, upgrade,
+  # sandboxing, rollback of a crashing build, and the sudo restriction.
+  systemd-deploy-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Test deploy units under real systemd
+        run: sudo ./deploy/ci-test.sh
+
   # Publishes the Debian 12 build to the rolling "deploy" release, which the
   # production host polls (deploy/pipo-deploy.sh). Only runs for main, and only
   # after tests and the Debian 12 build both passed.
   publish:
     runs-on: ubuntu-latest
-    needs: [build, release-debian12]
+    needs: [build, release-debian12, systemd-deploy-test]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     permissions:
       contents: write
