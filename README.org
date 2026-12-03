@@ -64,15 +64,5 @@ IRC user commands for thread replies:
 - Reply syntax: =>>TOKEN message= or =/reply TOKEN message=.
 - First-seen fallback context in =first_seen= mode includes a one-time hint like =reply with: >>K7F2 <message>=.
 
-
-** Continuous deployment (Debian 12, 1 core / 2 GiB)
-Nothing is compiled on the host. CI (=.github/workflows/build.yml=) builds on =debian:12= with the baseline x86-64 target (safe for Nehalem-class CPUs), and after tests pass on =main= publishes =pipo-debian12-x86_64.tar.gz= plus a =.sha256= to the rolling GitHub release =deploy=.
-
-On the host, =pipo-deploy.timer= runs =deploy/pipo-deploy.sh= every 5 min at low CPU/IO priority. It polls the tiny checksum file; on change it downloads and verifies the tarball, flips =~pipo/current=, and restarts =pipo.service=. If the new build is not active and restart-free 30 s later, it is rolled back and not retried. Two releases are kept. =pipo.service= has memory limits (=MemoryHigh=1400M=, =MemoryMax=1700M=) and sandboxing; the journal is capped at 200 MiB.
-
-#+BEGIN_SRC bash
-sudo ./deploy/install.sh   # once: user, libssl3/libsqlite3-0, units, sudoers rule
-# put config at ~pipo/etc/config.json (owner pipo, chmod 600), then:
-sudo systemctl start pipo-deploy.service
-journalctl -fu pipo -u pipo-deploy
-#+END_SRC
+** Continuous deployment
+CI builds a release binary on every push to =main= and, once tests pass, publishes it as a release asset. The =deploy/= directory holds a pull-based deployment for a single Linux host: a script that polls for new builds, verifies and installs them, and rolls back a build that fails to stay up, plus systemd units to run it. See the comments at the top of the files in =deploy/= for setup and details.
