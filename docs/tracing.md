@@ -1,14 +1,27 @@
 # Tracing message hops
 
 Pipo can record, per message, each hop it takes through the bridge. It is off
-unless `PIPO_TRACE_FILE` is set (the systemd unit sets it to
-`state/trace.jsonl`). Message text is never recorded, only kind and length, and
+unless `PIPO_TRACE_FILE` is set. Message text is never recorded, only kind and length, and
 anything token-shaped is redacted.
 
 | Variable | Meaning |
 |---|---|
 | `PIPO_TRACE_FILE` | JSONL file to append to. Unset = tracing off. |
 | `PIPO_TRACE_MAX_BYTES` | Rotate to `<file>.1` past this size (default 5 MiB). |
+
+## Turning it on
+
+On the deploy host the environment comes from `~pipo/etc/pipo.env`, which the
+unit loads through `EnvironmentFile=`. `deploy/install.sh` creates it once with
+`PIPO_TRACE_FILE=<home>/state/trace.jsonl` and never overwrites it. Edit it as
+the `pipo` user, then `sudo systemctl restart pipo.service`. Any other
+per-host variable goes in the same file.
+
+The continuous-deploy job only replaces the binary, so a change to
+`deploy/pipo.service` or `deploy/install.sh` reaches an already-installed host
+only by re-running `sudo ./deploy/install.sh` (idempotent; it keeps your
+`pipo.env`) or, for a unit-only change, copying the unit and running
+`systemctl daemon-reload`.
 
 ## Events
 

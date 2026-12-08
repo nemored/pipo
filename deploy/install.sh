@@ -16,6 +16,13 @@ install -d -o pipo -g pipo -m 0755 "$H/bin" "$H/releases"
 install -d -o pipo -g pipo -m 0755 "$H/etc" "$H/state"
 install -o pipo -g pipo -m 0755 "$SRC/pipo-deploy.sh" "$H/bin/"
 
+# Per-host environment for pipo.service (read via EnvironmentFile=). Seeded once, never
+# overwritten, so operators can edit it freely. Tracing is on by default; see docs/tracing.md.
+if [ ! -e "$H/etc/pipo.env" ]; then
+    printf '# Environment for pipo.service, one KEY=value per line (no quotes, no expansion).\n# Apply changes with: sudo systemctl restart pipo.service\nPIPO_TRACE_FILE=%s/state/trace.jsonl\n' "$H" >"$H/etc/pipo.env"
+    chown pipo:pipo "$H/etc/pipo.env"; chmod 0600 "$H/etc/pipo.env"
+fi
+
 for u in pipo.service pipo-deploy.service pipo-deploy.timer; do
     sed "s#@HOME@#$H#g" "$SRC/$u" >"/etc/systemd/system/$u"
 done
@@ -37,5 +44,6 @@ cat <<MSG
 Installed. Next: put your pipo config at $H/etc/config.json (owner pipo, chmod 600),
 optionally copy an existing SQLite db to $H/state/pipo.sqlite3, then run the first deploy:
   sudo systemctl start pipo-deploy.service
+Env:   $H/etc/pipo.env (per-host settings; tracing is enabled there)
 Logs:  journalctl -fu pipo -u pipo-deploy
 MSG
