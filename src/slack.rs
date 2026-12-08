@@ -189,15 +189,12 @@ impl Slack {
             tokio::select! {
             Some((channel, message))
                 = StreamExt::next(&mut input_buses) => {
-                let message = match message {
-                    Ok(message) => message,
-                    Err(e) => {
-                        // The bus overflowed because we fell behind; the
-                        // skipped messages are gone, but we're still healthy.
-                        eprintln!("Slack: bus receiver for {} lagged: {}", channel, e);
-                        continue;
-                    }
+                // A lag means we fell behind and skipped messages, but we're
+                // still healthy.
+                let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel, message) else {
+                    continue;
                 };
+                let pipo_id_for_trace = message.pipo_id();
                 match message {
                     Message::Action {
                     sender,
@@ -225,6 +222,7 @@ impl Slack {
                         .await {
                             eprintln!("Failed to post message:\
                                    {}", e);
+                            crate::trace::event("post", TRANSPORT_NAME, pipo_id_for_trace, crate::trace::ERROR, &format!("{:#}", e));
                         }
                     }
                     },
@@ -246,6 +244,7 @@ impl Slack {
                         .await {
                             eprintln!("Failed to post message:\
                                    {}", e);
+                            crate::trace::event("post", TRANSPORT_NAME, pipo_id_for_trace, crate::trace::ERROR, &format!("{:#}", e));
                         }
                     }
                     },
@@ -278,6 +277,7 @@ impl Slack {
                         .await {
                             eprintln!("Failed to post message:\
                                    {}", e);
+                            crate::trace::event("post", TRANSPORT_NAME, pipo_id_for_trace, crate::trace::ERROR, &format!("{:#}", e));
                         }
                     }
                     },
@@ -367,6 +367,7 @@ impl Slack {
                         .await {
                             eprintln!("Failed to post message:\
                                    {}", e);
+                            crate::trace::event("post", TRANSPORT_NAME, pipo_id_for_trace, crate::trace::ERROR, &format!("{:#}", e));
                         }
                     }
                     }
@@ -1346,12 +1347,40 @@ impl Slack {
                 team_id: _,
                 api_app_id: _,
                 event,
-                event_id: _,
+                event_id,
                 event_time: _,
                 authorizations: _,
                 is_ext_shared_channel: _,
                 event_context: _,
-            } => self.handle_event(event, false).await,
+            } => {
+                let desc = match &event {
+                    Event::Message(m) => format!(
+                        "message subtype={:?} has_bot_id={} channel={:?}",
+                        m.subtype,
+                        m.bot_id.is_some(),
+                        m.channel
+                    ),
+                    _ => "non-message event".to_string(),
+                };
+                crate::trace::event(
+                    "ingress",
+                    TRANSPORT_NAME,
+                    None,
+                    crate::trace::RECEIVED,
+                    &format!("event_id={:?} {}", event_id, desc),
+                );
+                let result = self.handle_event(event, false).await;
+                if let Err(e) = &result {
+                    crate::trace::event(
+                        "ingress",
+                        TRANSPORT_NAME,
+                        None,
+                        crate::trace::ERROR,
+                        &format!("event_id={:?} {} error: {:#}", event_id, desc, e),
+                    );
+                }
+                result
+            }
             EventPayload::UrlVerification {
                 token: _,
                 challenge: _,
@@ -2474,9 +2503,18 @@ impl Slack {
     }
 
     async fn send_message(&mut self, channel: &str, message: Message) -> anyhow::Result<()> {
+        let pipo_id = message.pipo_id();
+        let summary = message.trace_summary();
         match self.channels.get(channel) {
             Some(bus) => {
                 if let Err(e) = bus.send(message) {
+                    crate::trace::event(
+                        "bus_send",
+                        TRANSPORT_NAME,
+                        pipo_id,
+                        crate::trace::ERROR,
+                        &format!("channel={} {} error: {}", channel, summary, e),
+                    );
                     return Err(anyhow!(
                         "Couldn't send message to channel {}: \
                     {:#}",
@@ -2485,9 +2523,25 @@ impl Slack {
                     ));
                 }
             }
-            None => return Err(anyhow!("No bus for channel {}", channel)),
+            None => {
+                crate::trace::event(
+                    "bus_send",
+                    TRANSPORT_NAME,
+                    pipo_id,
+                    crate::trace::ERROR,
+                    &format!("channel={} {} error: no bus for channel", channel, summary),
+                );
+                return Err(anyhow!("No bus for channel {}", channel));
+            }
         }
 
+        crate::trace::event(
+            "bus_send",
+            TRANSPORT_NAME,
+            pipo_id,
+            crate::trace::OK,
+            &format!("channel={} {}", channel, summary),
+        );
         Ok(())
     }
 

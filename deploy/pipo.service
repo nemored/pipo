@@ -10,6 +10,7 @@ User=pipo
 Group=pipo
 ExecStart=@HOME@/current/pipo @HOME@/etc/config.json @HOME@/state/pipo.sqlite3
 # pipo exits 0 even on fatal errors, so restart unconditionally.
+Environment=PIPO_TRACE_FILE=@HOME@/state/trace.jsonl
 Restart=always
 RestartSec=10
 # Sized for a 2 GiB host: throttle first, kill before the OOM killer picks for us.
