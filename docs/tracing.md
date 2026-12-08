@@ -53,8 +53,9 @@ lost) are listed on their own. To look at one message directly:
 jq -c 'select(.pipo_id == 1234)' /path/to/trace.jsonl
 ```
 
-## Filing an issue
+## Filing a report
 
-Use the "Pipo misbehaved" issue template. It asks for the anomaly output and
-the expected behavior so that a fresh session can reproduce from the issue
-alone. Check the output for anything private before filing.
+Use `docs/incident-report-template.md`. It asks for the anomaly output and the
+expected behavior so a fresh session can reproduce from the report alone.
+File it somewhere private: this repository is public, so don't use its issues.
+Check the output for anything private first.

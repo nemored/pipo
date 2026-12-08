@@ -1,9 +1,12 @@
----
-name: Pipo misbehaved
-about: Filed by a diagnosing session (or a person) from a hop trace
-title: "[trace] "
-labels: bug
----
+# Pipo incident report (template)
+
+File this somewhere private, **not** in this repository's issues: the repo is
+public, and the report contains channel names, message IDs, timestamps and
+event IDs. A secret gist is unlisted, not access-controlled (anyone with the
+URL can read it), so prefer a tracker with real access control. Never paste
+tokens or message text.
+
+Title: `[trace] <one line summary>`
 
 ## Expected
 <!-- What should have happened, e.g. "message posted in Slack #x appears on IRC and Discord". -->
