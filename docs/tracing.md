@@ -55,7 +55,9 @@ jq -c 'select(.pipo_id == 1234)' /path/to/trace.jsonl
 
 ## Filing a report
 
-Use `docs/incident-report-template.md`. It asks for the anomaly output and the
+File an issue in the private repository `nemored/pipo-incidents` using its
+"Pipo misbehaved" template (a copy of the fields is in
+`docs/incident-report-template.md`). It asks for the anomaly output and the
 expected behavior so a fresh session can reproduce from the report alone.
-File it somewhere private: this repository is public, so don't use its issues.
-Check the output for anything private first.
+Don't use this repository's issues: it is public. Check the output for
+anything private first.

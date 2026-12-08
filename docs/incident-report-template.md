@@ -1,10 +1,9 @@
 # Pipo incident report (template)
 
-File this somewhere private, **not** in this repository's issues: the repo is
-public, and the report contains channel names, message IDs, timestamps and
-event IDs. A secret gist is unlisted, not access-controlled (anyone with the
-URL can read it), so prefer a tracker with real access control. Never paste
-tokens or message text.
+File this in the private repository `nemored/pipo-incidents` (its issue
+template is the canonical copy), **not** in this repository's issues: this repo
+is public, and a report contains channel names, message IDs, timestamps and
+event IDs. Never paste tokens or message text.
 
 Title: `[trace] <one line summary>`
 
