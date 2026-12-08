@@ -1946,7 +1946,9 @@ impl Discord {
             stream = StreamExt::next(&mut input_buses) => {
                 match stream {
                 Some((channel, message)) => {
-                    let message = message.unwrap();
+                    let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel.to_string(), message) else {
+                        continue;
+                    };
                     let channel_id = ChannelId::new(channel);
 
                     match message {
@@ -1979,13 +1981,22 @@ impl Discord {
                         }
                     },
                     Message::Bot {
-                        sender: _,
-                        pipo_id: _,
+                        sender,
+                        pipo_id,
                         transport: _,
                         message: _,
                         attachments: _,
                         is_edit: _,
                     } => {
+                        if sender != self.transport_id {
+                            crate::trace::event(
+                                "outcome",
+                                TRANSPORT_NAME,
+                                Some(pipo_id),
+                                crate::trace::DROPPED,
+                                "Message::Bot is not relayed by Discord",
+                            );
+                        }
                         continue
                     },
                     Message::Delete {

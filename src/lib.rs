@@ -19,6 +19,7 @@ pub(crate) mod protos;
 mod rachni;
 pub mod slack;
 mod supervisor;
+mod trace;
 #[cfg(test)]
 mod test_support;
 
@@ -125,6 +126,102 @@ struct Attachment {
     image_height: Option<u64>,
     image_width: Option<u64>,
     fallback: Option<String>,
+}
+
+/// Common receive-side handling for a bus stream item: traces it, and turns a
+/// lag (messages lost because this transport fell behind) into `None` so the
+/// caller can log-and-continue instead of panicking.
+pub(crate) fn trace_recv(
+    transport: &str,
+    transport_id: usize,
+    channel: &str,
+    item: Result<Message, impl fmt::Display>,
+) -> Option<Message> {
+    match item {
+        Ok(message) => {
+            if message.sender() != transport_id {
+                trace::event(
+                    "recv",
+                    transport,
+                    message.pipo_id(),
+                    trace::RECEIVED,
+                    &format!("channel={} {}", channel, message.trace_summary()),
+                );
+            }
+            Some(message)
+        }
+        Err(e) => {
+            eprintln!("{}: bus receiver for {} lagged: {}", transport, channel, e);
+            trace::event(
+                "recv",
+                transport,
+                None,
+                trace::LAGGED,
+                &format!("channel={} {}", channel, e),
+            );
+            None
+        }
+    }
+}
+
+impl Message {
+    /// Variant name, for tracing.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Message::Action { .. } => "action",
+            Message::Bot { .. } => "bot",
+            Message::Delete { .. } => "delete",
+            Message::Names { .. } => "names",
+            Message::Pin { .. } => "pin",
+            Message::Reaction { .. } => "reaction",
+            Message::Text { .. } => "text",
+        }
+    }
+
+    pub(crate) fn pipo_id(&self) -> Option<i64> {
+        match self {
+            Message::Action { pipo_id, .. }
+            | Message::Bot { pipo_id, .. }
+            | Message::Delete { pipo_id, .. }
+            | Message::Pin { pipo_id, .. }
+            | Message::Reaction { pipo_id, .. }
+            | Message::Text { pipo_id, .. } => Some(*pipo_id),
+            Message::Names { .. } => None,
+        }
+    }
+
+    pub(crate) fn sender(&self) -> usize {
+        match self {
+            Message::Action { sender, .. }
+            | Message::Bot { sender, .. }
+            | Message::Delete { sender, .. }
+            | Message::Names { sender, .. }
+            | Message::Pin { sender, .. }
+            | Message::Reaction { sender, .. }
+            | Message::Text { sender, .. } => *sender,
+        }
+    }
+
+    /// Text-free description for traces: kind, origin and sizes only.
+    pub(crate) fn trace_summary(&self) -> String {
+        let (text_len, attachments) = match self {
+            Message::Action { message, attachments, .. }
+            | Message::Bot { message, attachments, .. }
+            | Message::Text { message, attachments, .. } => (
+                message.as_ref().map(|m| m.chars().count()),
+                attachments.as_ref().map(|a| a.len()),
+            ),
+            Message::Names { message, .. } => (message.as_ref().map(|m| m.chars().count()), None),
+            _ => (None, None),
+        };
+        format!(
+            "kind={} sender={} text_len={} attachments={}",
+            self.kind(),
+            self.sender(),
+            text_len.map_or("none".into(), |n| n.to_string()),
+            attachments.unwrap_or(0)
+        )
+    }
 }
 
 impl fmt::Display for Message {
@@ -277,6 +374,17 @@ fn default_show_thread_root_marker() -> bool {
 
 pub async fn inner_main() -> anyhow::Result<()> {
     let args: Vec<String> = env::args().collect();
+    // `pipo trace-anomalies <trace-file>`: print messages that errored, were
+    // dropped or lagged, as JSON, and exit. See docs/tracing.md.
+    if args.get(1).map(String::as_str) == Some("trace-anomalies") {
+        let path = args
+            .get(2)
+            .cloned()
+            .or(env::var("PIPO_TRACE_FILE").ok())
+            .context("usage: pipo trace-anomalies <trace-file>")?;
+        println!("{}", serde_json::to_string_pretty(&trace::anomalies(&path)?)?);
+        return Ok(());
+    }
     let config_path = args.get(1).cloned().or(env::var("CONFIG_PATH").ok());
     let db_path = args.get(2).cloned().or(env::var("DB_PATH").ok());
     // Parse command line arguments

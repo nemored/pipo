@@ -56,6 +56,7 @@ publish() {
 #!/bin/sh
 readlink -f "\$0" > $H/state/last_start
 touch $H/state/can_write_state
+printf '%s' "\${PIPO_TRACE_FILE:-unset}" > $H/state/env_seen
 # ProtectHome=read-only must stop writes outside ReadWritePaths:
 if touch $H/etc/should_fail 2>/dev/null; then touch $H/state/ro_broken; fi
 exec sleep infinity
@@ -79,6 +80,15 @@ check "first deploy: v1 is what is running"   test "$(running)" = v1
 check "sandbox: state dir is writable"        test -e "$H/state/can_write_state"
 check "sandbox: rest of home is read-only"    test ! -e "$H/state/ro_broken"
 check "installed checksum recorded"           test -s "$H/state/installed.sha256"
+check "env file: seeded by install.sh, owned by pipo" \
+    test "$(stat -c %U:%a "$H/etc/pipo.env")" = pipo:600
+check "env file: PIPO_TRACE_FILE reaches the process" \
+    test "$(cat "$H/state/env_seen")" = "$H/state/trace.jsonl"
+# An operator edit survives and takes effect on restart (as the unprivileged user).
+printf 'PIPO_TRACE_FILE=/custom/trace.jsonl\n' >"$H/etc/pipo.env"
+sudo -u pipo sudo -n /usr/bin/systemctl restart pipo.service; sleep 1
+check "env file: an edit applies after restart" \
+    test "$(cat "$H/state/env_seen")" = /custom/trace.jsonl
 
 # ---- 2. no-op when nothing changed -----------------------------------------
 t0=$(systemctl show -p ActiveEnterTimestampMonotonic --value pipo.service)

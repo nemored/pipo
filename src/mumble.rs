@@ -220,7 +220,9 @@ impl Mumble {
                         self.send_ping().await?;
                     }
                     Some((channel, message)) = tokio_stream::StreamExt::next(&mut input_buses) => {
-                        let message = message.unwrap();
+                        let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel, message) else {
+                            continue;
+                        };
                         match self.handle_pipo_message(&channel, message).await {
                             Ok(_) => (),
                             Err(e) => {
@@ -601,8 +603,17 @@ impl Mumble {
 
                 Ok(())
             }
-            Message::Bot { .. } => {
+            Message::Bot { sender, pipo_id, .. } => {
                 // TODO
+                if sender != self.transport_id {
+                    crate::trace::event(
+                        "outcome",
+                        TRANSPORT_NAME,
+                        Some(pipo_id),
+                        crate::trace::DROPPED,
+                        "Message::Bot is not relayed by Mumble",
+                    );
+                }
                 Ok(())
             }
             Message::Delete { .. } => {

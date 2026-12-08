@@ -164,7 +164,9 @@ impl IRC {
                 tokio::select! {
                 Some((channel, message))
                     = tokio_stream::StreamExt::next(&mut input_buses) => {
-                    let message = message.unwrap();
+                    let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel, message) else {
+                        continue;
+                    };
                     match message {
                         Message::Action {
                         sender,
@@ -193,13 +195,22 @@ impl IRC {
                         },
                         Message::Bot {
                         sender,
-                        pipo_id: _,
+                        pipo_id,
                         transport,
                         message,
                         attachments,
                         is_edit,
                         } => {
                         if sender != self.transport_id {
+                            if !is_edit {
+                                crate::trace::event(
+                                    "outcome",
+                                    TRANSPORT_NAME,
+                                    Some(pipo_id),
+                                    crate::trace::DROPPED,
+                                    "Message::Bot text is not relayed by IRC (only attachments on edits)",
+                                );
+                            }
                             self.handle_bot_message(&client,
                                         &channel,
                                         transport,
