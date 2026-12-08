@@ -28,6 +28,32 @@ use crate::{Message, ThreadRef};
 pub mod objects;
 #[cfg(test)]
 mod recovery_tests;
+
+/// Parse errors can quote the offending value, which may be message text, and
+/// the trace must never hold that.
+fn redact_quoted(error: &str) -> String {
+    lazy_static! {
+        static ref QUOTED: Regex = Regex::new(r#""(?:[^"\\]|\\.)*""#).unwrap();
+    }
+
+    QUOTED.replace_all(error, "\"…\"").into_owned()
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::redact_quoted;
+
+    #[test]
+    fn quoted_values_are_removed_from_parse_errors() {
+        let error = serde_json::from_str::<u64>(r#""secret \"quoted\" words""#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("secret"));
+        let redacted = redact_quoted(&error);
+        assert!(!redacted.contains("secret") && !redacted.contains("words"));
+        assert!(redacted.contains("expected u64"));
+    }
+}
 use objects::{Message as SlackMessage, *};
 //mod parse;
 //use parse::*;
@@ -1336,7 +1362,17 @@ impl Slack {
                 self.handle_slash_command_payload(accepts_response_payload, payload)
                     .await
             }
-            Response::Unhandled { error } => Err(anyhow!("Unhandled response type: {}", error)),
+            Response::Unhandled { error } => {
+                // Never reaches the `ingress` trace, so record it here.
+                crate::trace::event(
+                    "ingress",
+                    TRANSPORT_NAME,
+                    None,
+                    crate::trace::ERROR,
+                    &format!("unparsed websocket message: {}", redact_quoted(&error)),
+                );
+                Err(anyhow!("Unhandled response type: {}", error))
+            }
         }
     }
 
@@ -1461,7 +1497,9 @@ impl Slack {
                 };
                 let (channel_name, channel_id) = self.resolve_channel_name_and_id(channel)?;
 
-                let rich_text = if let Some(blocks) = blocks {
+                let rich_text = if let Some(blocks) =
+                    blocks.filter(|blocks| objects::rich_text_is_complete(blocks))
+                {
                     let mut rich_text = String::new();
                     for block in blocks.iter() {
                         match block {

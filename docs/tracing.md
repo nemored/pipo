@@ -29,7 +29,7 @@ One JSON object per line: `ts`, `hop`, `transport`, `pipo_id`, `outcome`, `detai
 
 | hop | meaning |
 |---|---|
-| `ingress` | Slack delivered an event (`detail` has subtype / whether it has a `bot_id`). `error` = pipo failed handling it. |
+| `ingress` | Slack delivered an event (`detail` has subtype / whether it has a `bot_id`). `error` = pipo failed handling it, or couldn't parse a websocket message at all (quoted values are removed from the parse error). |
 | `bus_send` | A transport put a message on a bus. `error` = no bus for the channel, or no receivers. |
 | `recv` | A transport took a message off a bus. `lagged` = it fell behind and lost messages. |
 | `post` | Slack failed to post a relayed message. |
