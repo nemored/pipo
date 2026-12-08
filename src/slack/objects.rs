@@ -99,6 +99,7 @@ pub struct Message {
     pub deleted_ts: Option<String>,
     pub team: Option<String>,
     pub attachments: Option<Vec<Attachment>>,
+    #[serde(default, deserialize_with = "lenient_blocks")]
     pub blocks: Option<Vec<Block>>,
     pub channel: Option<String>,
     pub previous_message: Option<Box<Event>>,
@@ -279,6 +280,37 @@ pub struct Attachment {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Timestamp(pub String);
 
+/// Deserialize `blocks` one at a time, so that a block pipo doesn't understand
+/// becomes `Block::Unparsed` instead of rejecting the whole message.
+fn lenient_blocks<'de, D>(deserializer: D) -> Result<Option<Vec<Block>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let blocks = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+
+    Ok(blocks.map(|blocks| {
+        blocks
+            .into_iter()
+            .map(|value| {
+                let kind = value["type"].as_str().unwrap_or_default().to_string();
+
+                Block::deserialize(value).unwrap_or(Block::Unparsed { kind })
+            })
+            .collect()
+    }))
+}
+
+/// Whether a message's text can be built from its `rich_text` blocks. If not
+/// (there are none, or one couldn't be parsed), use its `text` field instead.
+pub fn rich_text_is_complete(blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .any(|block| matches!(block, Block::RichText { .. }))
+        && !blocks
+            .iter()
+            .any(|block| matches!(block, Block::Unparsed { kind } if kind == "rich_text"))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
@@ -325,6 +357,10 @@ pub enum Block {
         block_id: Option<String>,
         fields: Option<Vec<Text>>,
         accessory: Option<Element>,
+    },
+    /// A block that failed to parse; see `lenient_blocks`.
+    Unparsed {
+        kind: String,
     },
 }
 
@@ -701,6 +737,7 @@ pub struct ChatPostMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_blocks")]
     pub blocks: Option<Vec<Block>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
@@ -741,6 +778,7 @@ pub struct ChatPostEphemeralMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_blocks")]
     pub blocks: Option<Vec<Block>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_emoji: Option<String>,
@@ -765,6 +803,7 @@ pub struct ChatUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_blocks")]
     pub blocks: Option<Vec<Block>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_ids: Option<Vec<String>>,
@@ -878,5 +917,79 @@ impl Serialize for Timestamp {
         S: Serializer,
     {
         serializer.serialize_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Socket Mode envelope for a user message with the given blocks.
+    fn envelope(blocks: &str) -> String {
+        format!(
+            r#"{{"type":"events_api","envelope_id":"e1","accepts_response_payload":false,
+            "retry_attempt":0,"retry_reason":"","payload":{{"type":"event_callback",
+            "token":"t","team_id":"T1","api_app_id":"A1","event_id":"Ev1","event_time":1,
+            "authorizations":[],"is_ext_shared_channel":false,"event_context":"c",
+            "event":{{"type":"message","channel":"C1","user":"U1","ts":"1.0",
+            "text":"hello","blocks":{blocks}}}}}}}"#
+        )
+    }
+
+    fn parse(blocks: &str) -> Result<Response, serde_json::Error> {
+        serde_json::from_str(&envelope(blocks))
+    }
+
+    #[test]
+    fn message_with_app_attribution_footer_parses() {
+        let response = parse(
+            r#"[{"type":"rich_text","block_id":"a","elements":[{"type":"rich_text_section",
+            "elements":[{"type":"text","text":"hello"}]}]},
+            {"type":"context","block_id":"b","elements":[
+            {"type":"mrkdwn","text":"*Sent using* Claude","verbatim":false}]}]"#,
+        );
+        assert!(response.is_ok(), "{:?}", response.err());
+    }
+
+    fn blocks(json: &str) -> Vec<Block> {
+        match parse(json).unwrap() {
+            Response::EventsApi {
+                payload:
+                    EventPayload::EventCallback {
+                        event: Event::Message(message),
+                        ..
+                    },
+                ..
+            } => message.blocks.unwrap(),
+            other => panic!("not a message: {:?}", other),
+        }
+    }
+
+    const RICH_TEXT: &str = r#"{"type":"rich_text","elements":[{"type":"rich_text_section",
+        "elements":[{"type":"text","text":"hello"}]}]}"#;
+    const FOOTER: &str = r#"{"type":"context","elements":[{"type":"mrkdwn","text":"x"}]}"#;
+
+    #[test]
+    fn unparsed_footer_leaves_rich_text_usable() {
+        let blocks = blocks(&format!("[{RICH_TEXT},{FOOTER}]"));
+        assert!(matches!(blocks[0], Block::RichText { .. }));
+        assert!(matches!(&blocks[1], Block::Unparsed { kind } if kind == "context"));
+        assert!(rich_text_is_complete(&blocks));
+    }
+
+    #[test]
+    fn text_field_is_used_without_complete_rich_text() {
+        // Body carried in a block type pipo doesn't read.
+        let section = r#"{"type":"section","text":{"type":"mrkdwn","text":"hello"}}"#;
+        assert!(!rich_text_is_complete(&blocks(&format!(
+            "[{section},{FOOTER}]"
+        ))));
+        let unknown = r#"{"type":"markdown","text":"hello"}"#;
+        assert!(!rich_text_is_complete(&blocks(&format!("[{unknown}]"))));
+        // A rich_text block holding an element pipo doesn't know.
+        let partial = r#"{"type":"rich_text","elements":[{"type":"not_a_thing"}]}"#;
+        assert!(!rich_text_is_complete(&blocks(&format!(
+            "[{RICH_TEXT},{partial}]"
+        ))));
     }
 }
