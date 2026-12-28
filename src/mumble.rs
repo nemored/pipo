@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     convert::TryInto,
     io::SeekFrom,
+    net::Ipv6Addr,
     sync::{Arc, Mutex},
 };
 
@@ -38,6 +39,7 @@ use crate::protos::Mumble as mumble;
 use cert_verifier::MumbleCertVerifier;
 
 const TRANSPORT_NAME: &'static str = "Mumble";
+const DEFAULT_PORT: u16 = 64738;
 
 // Type (u16) and payload length (u32), both big-endian.
 const HEADER_LEN: usize = 6;
@@ -233,13 +235,11 @@ impl Mumble {
                 .with_no_client_auth();
         }
         let config = TlsConnector::from(Arc::new(config));
-        let (hostname, port) = self
-            .server
-            .split_once(":")
-            .or(Some((&self.server, "64738")))
-            .unwrap();
-        let dns_name = ServerName::try_from(hostname.to_string())?;
-        let socket = TcpStream::connect(self.server.as_ref())
+        let (hostname, port) = split_server_address(&self.server)?;
+        // An IPv6 zone ID only matters for dialing; TLS names cannot carry one.
+        let tls_name = hostname.split('%').next().unwrap_or(hostname);
+        let dns_name = ServerName::try_from(tls_name.to_string())?;
+        let socket = TcpStream::connect((hostname, port))
             .await
             .context("Failed to connect to the TCP socket")?;
         let mut stream = config.connect(dns_name, socket).await?;
@@ -796,6 +796,45 @@ fn print_protobuf_message<M: ProtobufMessage + std::fmt::Debug>(message: &M) {
     if cfg!(debug_assertions) {
         println!("{}: {:?}", M::NAME, message);
     }
+}
+
+/// Split the configured server address into the host and port to dial.
+///
+/// Accepts `host`, `host:port`, a bare or bracketed IPv6 address, and
+/// `[address]:port`. An unbracketed address whose last group can be read as a
+/// port (`fd00::1:8080`) is read that way; bracket it to say otherwise.
+fn split_server_address(server: &str) -> anyhow::Result<(&str, u16)> {
+    let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .with_context(|| format!("Missing ']' in server address '{}'", server))?;
+        if rest.is_empty() {
+            (host, None)
+        } else {
+            let port = rest
+                .strip_prefix(':')
+                .with_context(|| format!("Expected ':port' after ']' in '{}'", server))?;
+            (host, Some(port))
+        }
+    } else {
+        match server.rsplit_once(':') {
+            Some((host, port))
+                if server.parse::<Ipv6Addr>().is_err()
+                    || (host.parse::<Ipv6Addr>().is_ok() && port.parse::<u16>().is_ok()) =>
+            {
+                (host, Some(port))
+            }
+            _ => (server, None),
+        }
+    };
+    let port = match port {
+        Some(port) => port
+            .parse()
+            .with_context(|| format!("Invalid port in server address '{}'", server))?,
+        None => DEFAULT_PORT,
+    };
+
+    Ok((host, port))
 }
 
 fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec<u8>> {

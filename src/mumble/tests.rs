@@ -339,3 +339,25 @@ fn split_frame_takes_whole_frames_and_refuses_oversized_ones() {
         assert!(split_frame(&mut BytesMut::from(&header[..])).is_err());
     }
 }
+
+#[test]
+fn server_addresses_are_split_into_host_and_port() {
+    for (server, host, port) in [
+        ("mumble.example.org", "mumble.example.org", 64738),
+        ("mumble.example.org:1234", "mumble.example.org", 1234),
+        ("127.0.0.1", "127.0.0.1", 64738),
+        ("127.0.0.1:1234", "127.0.0.1", 1234),
+        ("::1", "::1", 64738),
+        ("2001:db8::1", "2001:db8::1", 64738),
+        ("[::1]", "::1", 64738),
+        ("[::1]:1234", "::1", 1234),
+        ("fd00::1:64738", "fd00::1", 64738),
+        ("fd00::1:8080", "fd00::1", 8080),
+        ("fe80::1%eth0:1234", "fe80::1%eth0", 1234),
+    ] {
+        assert_eq!(super::split_server_address(server).unwrap(), (host, port));
+    }
+    for server in ["host:", "host:mumble", "[::1", "[::1]1234"] {
+        assert!(super::split_server_address(server).is_err(), "{}", server);
+    }
+}
