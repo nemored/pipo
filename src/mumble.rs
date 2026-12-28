@@ -498,8 +498,16 @@ impl Mumble {
         // Use the session ID as the actor index because ???
         let session = message.session();
 
-        if let Some(user) = self.users.get(&session) {
-            (|| message.merge_from_bytes(&user.write_to_bytes()?))().unwrap();
+        // Updates are partial, so merge the update over the stored state.
+        if let Some(mut user) = self.users.remove(&session) {
+            // Merging appends repeated fields. These are one-off requests
+            // rather than state, so don't accumulate them.
+            user.temporary_access_tokens.clear();
+            user.listening_channel_add.clear();
+            user.listening_channel_remove.clear();
+
+            (|| user.merge_from_bytes(&message.write_to_bytes()?))().unwrap();
+            message = user;
         }
 
         self.users.insert(session, message);
