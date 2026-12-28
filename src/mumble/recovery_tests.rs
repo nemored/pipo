@@ -40,6 +40,34 @@ async fn run_fails_when_the_server_goes_away() {
     );
 }
 
+/// A server that stops reading must not block the transport for good. A half
+/// written message leaves the stream unusable, so `run()` has to end.
+#[tokio::test]
+async fn run_fails_when_a_write_stalls() {
+    let server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let mut fx = server.client().await;
+    let bus = fx.bus.clone();
+    let running = tokio::spawn(async move { fx.mumble.run().await });
+    peer.wait_for_user("pipo", |s| s.self_deaf()).await;
+
+    server.pause();
+    // With the clock paused, time jumps to the next deadline whenever nothing
+    // else can happen, so the test does not sit out the real timeout.
+    time::pause();
+    // Far more than the socket buffers hold.
+    bus.send(bus_text(0, "bob", &"x".repeat(32_000_000), false))
+        .unwrap();
+
+    let result = time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the write blocked the transport for two minutes")
+        .unwrap();
+
+    let error = format!("{:#}", result.expect_err("run() should fail"));
+    assert!(error.contains("Timed out writing"), "{}", error);
+}
+
 #[tokio::test]
 async fn run_fails_when_the_server_rejects_the_login() {
     let server = Murmur::configured(Some("sekrit"), 30).await;
