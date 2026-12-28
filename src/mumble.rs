@@ -408,7 +408,8 @@ impl Mumble {
                     mumble::SuggestConfig::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
             }
-            _ => unimplemented!(),
+            // Message types we don't know about are ignored.
+            _ => (),
         }
 
         Ok(())
