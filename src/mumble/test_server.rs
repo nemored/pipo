@@ -151,6 +151,10 @@ impl TestCert {
         }
     }
 
+    pub fn key_der(&self) -> PrivatePkcs8KeyDer<'static> {
+        self.key.clone_key()
+    }
+
     pub fn path_string(&self) -> String {
         self.path.to_str().unwrap().to_string()
     }
@@ -189,7 +193,16 @@ impl FakeServer {
 
     /// Present `cert` while signing the handshake with `key`.
     pub async fn serving(cert: TestCert, key: PrivateKeyDer<'static>) -> FakeServer {
-        let builder = ServerConfig::builder();
+        FakeServer::speaking(rustls::ALL_VERSIONS, cert, key).await
+    }
+
+    /// Like `serving`, limited to the given TLS versions.
+    pub async fn speaking(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        cert: TestCert,
+        key: PrivateKeyDer<'static>,
+    ) -> FakeServer {
+        let builder = ServerConfig::builder_with_protocol_versions(versions);
         let key = builder
             .crypto_provider()
             .key_provider

@@ -354,22 +354,45 @@ async fn a_self_signed_certificate_is_refused_unless_pinned() {
     assert!(error.contains("invalid peer certificate"), "{}", error);
 }
 
-#[tokio::test]
-#[ignore = "known security bug: the pinned verifier accepts any handshake signature"]
-async fn the_pinned_certificate_without_its_key_is_refused() {
+/// The pinned certificate is public, so presenting it proves nothing: the
+/// server must also sign the handshake with the matching key.
+async fn assert_impostor_is_refused(version: &'static rustls::SupportedProtocolVersion) {
     let cert = TestCert::new();
     let other_key = rcgen::KeyPair::generate().unwrap();
-    let impostor = FakeServer::serving(
+    let impostor = FakeServer::speaking(
+        &[version],
         cert,
         PrivateKeyDer::try_from(other_key.serialize_der()).unwrap(),
     )
     .await;
-    let _running = Running::start(impostor.client(None).await.mumble);
+    let running = Running::start(impostor.client(None).await.mumble);
 
     assert!(
         impostor.try_accept().await.is_err(),
         "the transport completed a handshake with an impostor"
     );
+    let error = running.error().await;
+    assert!(error.contains("BadSignature"), "{}", error);
+}
+
+#[tokio::test]
+async fn the_pinned_certificate_without_its_key_is_refused_over_tls13() {
+    assert_impostor_is_refused(&rustls::version::TLS13).await;
+}
+
+#[tokio::test]
+async fn the_pinned_certificate_without_its_key_is_refused_over_tls12() {
+    assert_impostor_is_refused(&rustls::version::TLS12).await;
+}
+
+#[tokio::test]
+async fn the_pinned_certificate_is_accepted_over_tls12() {
+    let cert = TestCert::new();
+    let key = PrivateKeyDer::from(cert.key_der());
+    let server = FakeServer::speaking(&[&rustls::version::TLS12], cert, key).await;
+    let _running = Running::start(server.client(None).await.mumble);
+
+    assert!(server.try_accept().await.is_ok());
 }
 
 #[tokio::test]
