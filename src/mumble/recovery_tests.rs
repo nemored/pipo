@@ -68,6 +68,74 @@ async fn run_fails_when_a_write_stalls() {
     assert!(error.contains("Timed out writing"), "{}", error);
 }
 
+/// A server that accepts the connection and then says nothing must not leave
+/// the transport connecting for good.
+#[tokio::test]
+async fn run_fails_when_the_handshake_stalls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let _socket = listener.accept().await;
+        std::future::pending::<()>().await
+    });
+    let mut fx = fixture(addr, None, None).await;
+    // As above, skip the clock ahead instead of sitting out the timeout.
+    time::pause();
+
+    let result = time::timeout(Duration::from_secs(120), fx.mumble.run())
+        .await
+        .expect("connecting blocked the transport for two minutes");
+
+    let error = format!("{:#}", result.expect_err("run() should fail"));
+    assert!(error.contains("Timed out connecting"), "{}", error);
+    server.abort();
+}
+
+/// Pings are small enough to keep "sending" into the socket buffer of a server
+/// that has stopped, so only the lack of replies shows that it is gone.
+#[tokio::test]
+async fn run_fails_when_the_server_goes_silent() {
+    let server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let mut fx = server.client().await;
+    let running = tokio::spawn(async move { fx.mumble.run().await });
+    peer.wait_for_user("pipo", |s| s.self_deaf()).await;
+
+    server.pause();
+    time::pause();
+
+    let result = time::timeout(Duration::from_secs(120), running)
+        .await
+        .expect("the silent server went unnoticed for two minutes")
+        .unwrap();
+
+    let error = format!("{:#}", result.expect_err("run() should fail"));
+    assert!(error.contains("Nothing received"), "{}", error);
+}
+
+/// A quiet server still answers pings, and that must be enough to stay
+/// connected.
+#[tokio::test]
+async fn run_keeps_a_quiet_connection() {
+    let server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let mut fx = server.client().await;
+    let running = tokio::spawn(async move { fx.mumble.run().await });
+    peer.wait_for_user("pipo", |s| s.self_deaf()).await;
+
+    // Ninety seconds of the transport's clock, pausing in real time after each
+    // ping so the reply can arrive.
+    for _ in 0..9 {
+        time::pause();
+        time::advance(Duration::from_secs(10)).await;
+        time::resume();
+        time::sleep(Duration::from_millis(200)).await;
+    }
+
+    assert!(!running.is_finished(), "{:?}", running.await);
+    running.abort();
+}
+
 #[tokio::test]
 async fn run_fails_when_the_server_rejects_the_login() {
     let server = Murmur::configured(Some("sekrit"), 30).await;
