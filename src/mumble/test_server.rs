@@ -1,10 +1,16 @@
-//! A fake Mumble server (TLS, length-prefixed protobuf) that a test drives by
-//! hand, plus helpers to build a `Mumble` transport pointed at it.
+//! A real Murmur (`mumble-server`) run for one test, a second client to observe
+//! the transport through it, and helpers to build a `Mumble` transport.
+//!
+//! Murmur must be installed (`apt install mumble-server`). Set `MURMUR_BIN` if
+//! it is not on `PATH` under that name.
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    fs::File,
+    net::TcpListener,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -15,22 +21,19 @@ use protobuf::Message as ProtobufMessage;
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::broadcast,
-    time::{self, Duration},
+    net::TcpStream,
+    sync::{broadcast, mpsc},
+    time::{self, Duration, Instant},
 };
 use tokio_rustls::{
     rustls::{
-        self,
-        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-        server::{ClientHello, ResolvesServerCert},
-        sign, ServerConfig,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
+        ClientConfig,
     },
-    server::TlsStream,
-    TlsAcceptor,
+    TlsConnector,
 };
 
-use super::{build_packet, mumble, Mumble};
+use super::{build_packet, cert_verifier::MumbleCertVerifier, mumble, Mumble};
 use crate::{test_support::TestDb, Message};
 
 pub(super) const TRANSPORT_ID: usize = 3;
@@ -46,6 +49,9 @@ pub(super) const CHANNEL_STATE: u16 = 7;
 pub(super) const USER_REMOVE: u16 = 8;
 pub(super) const USER_STATE: u16 = 9;
 pub(super) const TEXT_MESSAGE: u16 = 11;
+pub(super) const USER_STATS: u16 = 22;
+
+const SUPERUSER_PASSWORD: &str = "superuser-test-password";
 
 pub(super) fn channel_state(id: u32, name: &str) -> mumble::ChannelState {
     let mut channel = mumble::ChannelState::new();
@@ -128,28 +134,37 @@ pub(super) async fn fixture(
     }
 }
 
+fn temp_path(name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "pipo-test-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst),
+        name
+    ))
+}
+
 /// A self-signed certificate written to disk in the DER form `server_cert`
 /// expects. The file is removed on drop.
 pub(super) struct TestCert {
     pub der: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
+    cert_pem: String,
+    key_pem: String,
     pub path: PathBuf,
 }
 
 impl TestCert {
     pub fn new() -> TestCert {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "pipo-test-{}-{}.der",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
+        let path = temp_path("cert.der");
         std::fs::write(&path, cert.der()).unwrap();
         TestCert {
             der: cert.der().clone(),
             key: PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
+            cert_pem: cert.pem(),
+            key_pem: signing_key.serialize_pem(),
             path,
         }
     }
@@ -169,152 +184,299 @@ impl Drop for TestCert {
     }
 }
 
-/// Serves whatever it is given, without checking that the key fits the
-/// certificate, so a test can play an impostor.
-#[derive(Debug)]
-struct Unchecked(Arc<sign::CertifiedKey>);
-
-impl ResolvesServerCert for Unchecked {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
-}
-
-pub(super) struct FakeServer {
-    pub addr: SocketAddr,
+/// A running Murmur with a channel `general`. Killed and cleaned up on drop.
+pub(super) struct Murmur {
+    pub addr: String,
     pub cert: TestCert,
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
+    /// The ID Murmur gave `general`.
+    pub general: u32,
+    password: Option<String>,
+    dir: PathBuf,
+    child: Option<Child>,
 }
 
-impl FakeServer {
-    pub async fn start() -> FakeServer {
+impl Murmur {
+    pub async fn start() -> Murmur {
+        Murmur::configured(None, 30).await
+    }
+
+    /// `password` is the server password; `timeout` is how many seconds Murmur
+    /// waits for a ping before dropping a client.
+    pub async fn configured(password: Option<&str>, timeout: u32) -> Murmur {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = temp_path("murmur");
+        std::fs::create_dir(&dir).unwrap();
         let cert = TestCert::new();
-        let key = PrivateKeyDer::from(cert.key.clone_key());
-        FakeServer::serving(cert, key).await
-    }
+        std::fs::write(dir.join("cert.pem"), &cert.cert_pem).unwrap();
+        std::fs::write(dir.join("key.pem"), &cert.key_pem).unwrap();
+        let dir_name = dir.display();
+        // Run as root (some containers), Murmur would switch to its service
+        // account, which cannot open the files in `dir`.
+        let uname = match std::fs::metadata("/proc/self") {
+            Ok(me) if me.uid() == 0 => "uname=root\n",
+            _ => "",
+        };
+        std::fs::write(
+            dir.join("murmur.ini"),
+            format!(
+                "{uname}\
+                 database={dir_name}/murmur.sqlite\n\
+                 host=127.0.0.1\n\
+                 port={port}\n\
+                 serverpassword={password}\n\
+                 sslCert={dir_name}/cert.pem\n\
+                 sslKey={dir_name}/key.pem\n\
+                 timeout={timeout}\n\
+                 textmessagelength=1048576\n\
+                 imagemessagelength=1048576\n\
+                 messageburst=1000\n\
+                 messagelimit=1000\n\
+                 autobanAttempts=0\n\
+                 bonjour=false\n\
+                 ice=\n",
+                password = password.unwrap_or(""),
+            ),
+        )
+        .unwrap();
 
-    /// Present `cert` while signing the handshake with `key`.
-    pub async fn serving(cert: TestCert, key: PrivateKeyDer<'static>) -> FakeServer {
-        FakeServer::speaking(rustls::ALL_VERSIONS, cert, key).await
-    }
-
-    /// Like `serving`, limited to the given TLS versions.
-    pub async fn speaking(
-        versions: &[&'static rustls::SupportedProtocolVersion],
-        cert: TestCert,
-        key: PrivateKeyDer<'static>,
-    ) -> FakeServer {
-        let builder = ServerConfig::builder_with_protocol_versions(versions);
-        let key = builder
-            .crypto_provider()
-            .key_provider
-            .load_private_key(key)
-            .unwrap();
-        let certified = sign::CertifiedKey::new(vec![cert.der.clone()], key);
-        let config: rustls::ServerConfig = builder
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        FakeServer {
-            addr: listener.local_addr().unwrap(),
+        let mut murmur = Murmur {
+            addr: format!("127.0.0.1:{}", port),
             cert,
-            listener,
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+            general: 0,
+            password: password.map(str::to_string),
+            dir,
+            child: None,
+        };
+        let status = murmur
+            .command()
+            .args(["-supw", SUPERUSER_PASSWORD])
+            .status()
+            .expect("could not run Murmur; install mumble-server or set MURMUR_BIN");
+        assert!(status.success(), "{}", murmur.log());
+        murmur.restart().await;
+        murmur.general = murmur.create_channel("general").await;
+        murmur
+    }
+
+    fn command(&self) -> Command {
+        let binary = std::env::var("MURMUR_BIN").unwrap_or_else(|_| "mumble-server".to_string());
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("murmur.log"))
+            .unwrap();
+        let mut command = Command::new(binary);
+        command
+            .arg("-ini")
+            .arg(self.dir.join("murmur.ini"))
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        command
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("murmur.log")).unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// (Re)start on the same port, database and certificate.
+    pub async fn restart(&mut self) {
+        self.stop();
+        self.child = Some(self.command().arg("-fg").spawn().unwrap());
+        let deadline = Instant::now() + WAIT;
+        while TcpStream::connect(&self.addr).await.is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "Murmur did not start:\n{}",
+                self.log()
+            );
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn create_channel(&self, name: &str) -> u32 {
+        let mut admin = self.login("SuperUser", Some(SUPERUSER_PASSWORD)).await;
+        let mut channel = mumble::ChannelState::new();
+        channel.set_parent(0);
+        channel.set_name(name.to_string());
+        admin.send(CHANNEL_STATE, &channel).await;
+        loop {
+            let created: mumble::ChannelState = admin.expect(CHANNEL_STATE).await;
+            if created.name() == name {
+                return created.channel_id();
+            }
         }
     }
 
     /// A transport that pins this server's certificate.
-    pub async fn client(&self, password: Option<&str>) -> Fixture {
+    pub async fn client(&self) -> Fixture {
         fixture(
-            self.addr.to_string(),
-            password,
+            self.addr.clone(),
+            self.password.as_deref(),
             Some(self.cert.path_string()),
         )
         .await
     }
 
-    /// Accept one TCP connection and attempt the TLS handshake.
-    pub async fn try_accept(&self) -> std::io::Result<Session> {
-        let (sock, _) = time::timeout(WAIT, self.listener.accept())
-            .await
-            .expect("no connection from the transport")?;
-        let stream = time::timeout(WAIT, self.acceptor.accept(sock))
-            .await
-            .expect("TLS handshake stalled")?;
-        Ok(Session { stream })
+    /// Another user, logged in and placed in the root channel.
+    pub async fn peer(&self, name: &str) -> Peer {
+        self.login(name, self.password.as_deref()).await
     }
 
-    pub async fn accept(&self) -> Session {
-        self.try_accept().await.expect("TLS handshake failed")
+    /// A user with the rights to ask about other users.
+    pub async fn admin(&self) -> Peer {
+        self.login("SuperUser", Some(SUPERUSER_PASSWORD)).await
+    }
+
+    async fn login(&self, name: &str, password: Option<&str>) -> Peer {
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(MumbleCertVerifier::new(
+                self.cert.der.clone(),
+            )))
+            .with_no_client_auth();
+        let socket = TcpStream::connect(&self.addr).await.unwrap();
+        let stream = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .await
+            .unwrap();
+        let (mut reader, writer) = tokio::io::split(stream);
+
+        // Read in a task so that a timed out wait never loses half a frame.
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        let reading = tokio::spawn(async move {
+            while let Ok(typ) = reader.read_u16().await {
+                let Ok(len) = reader.read_u32().await else {
+                    break;
+                };
+                let mut payload = vec![0; len as usize];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frames_tx.send((typ, payload)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut peer = Peer {
+            writer,
+            frames,
+            reading,
+            session: 0,
+            users: HashMap::new(),
+        };
+
+        let mut version = mumble::Version::new();
+        version.set_version(super::MUMBLE_VERSION);
+        peer.send(VERSION, &version).await;
+        let mut auth = mumble::Authenticate::new();
+        auth.set_username(name.to_string());
+        if let Some(password) = password {
+            auth.set_password(password.to_string());
+        }
+        peer.send(AUTHENTICATE, &auth).await;
+        let sync: mumble::ServerSync = peer.expect(SERVER_SYNC).await;
+        peer.session = sync.session();
+        peer
     }
 }
 
-/// The server's end of one connection.
-pub(super) struct Session {
-    stream: TlsStream<TcpStream>,
+impl Drop for Murmur {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
-impl Session {
-    /// The next frame from the client, as (type, payload).
-    pub async fn read_frame(&mut self) -> (u16, Vec<u8>) {
-        time::timeout(WAIT, async {
-            let typ = self.stream.read_u16().await.expect("connection ended");
-            let len = self.stream.read_u32().await.unwrap() as usize;
-            assert!(len <= super::MAX_PAYLOAD, "bogus frame length {}", len);
-            let mut payload = vec![0; len];
-            self.stream.read_exact(&mut payload).await.unwrap();
-            (typ, payload)
-        })
-        .await
-        .expect("timed out waiting for a frame")
+/// A second Mumble client, seeing what any user of the server would see.
+pub(super) struct Peer {
+    writer: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    frames: mpsc::UnboundedReceiver<(u16, Vec<u8>)>,
+    reading: tokio::task::JoinHandle<()>,
+    pub session: u32,
+    /// Every UserState seen so far, by session, in the order received.
+    users: HashMap<u32, Vec<mumble::UserState>>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
+}
+
+impl Peer {
+    pub async fn send<M: ProtobufMessage>(&mut self, typ: u16, message: &M) {
+        let packet = build_packet(typ, message).unwrap();
+        self.writer.write_all(&packet).await.unwrap();
+        self.writer.flush().await.unwrap();
     }
 
-    /// The next frame, which must be of type `typ`; pings are skipped.
+    async fn next_frame(&mut self) -> (u16, Vec<u8>) {
+        let (typ, payload) = self.frames.recv().await.expect("Murmur hung up");
+        assert_ne!(typ, REJECT, "Murmur rejected the peer");
+        if typ == USER_STATE {
+            let user = mumble::UserState::parse_from_bytes(&payload).unwrap();
+            self.users.entry(user.session()).or_default().push(user);
+        }
+        (typ, payload)
+    }
+
+    /// The next message of type `typ`; anything else is passed over.
     pub async fn expect<M: ProtobufMessage>(&mut self, typ: u16) -> M {
-        // One deadline for the whole wait: the transport's pings arrive often
-        // enough to keep restarting the timeout on each single read.
         time::timeout(WAIT, async {
             loop {
-                let (got, payload) = self.read_frame().await;
-                if got == PING && typ != PING {
-                    continue;
+                let (got, payload) = self.next_frame().await;
+                if got == typ {
+                    return M::parse_from_bytes(&payload).unwrap();
                 }
-                assert_eq!(got, typ, "unexpected frame type");
-                return M::parse_from_bytes(&payload).unwrap();
             }
         })
         .await
-        .expect("timed out waiting for a frame")
+        .unwrap_or_else(|_| panic!("timed out waiting for message type {}", typ))
     }
 
-    pub async fn send_raw(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).await.unwrap();
-        self.stream.flush().await.unwrap();
+    /// Wait for a user named `name` to have sent a state matching `matches`,
+    /// and return their session.
+    pub async fn wait_for_user(
+        &mut self,
+        name: &str,
+        matches: impl Fn(&mumble::UserState) -> bool,
+    ) -> u32 {
+        time::timeout(WAIT, async {
+            loop {
+                let found = self.users.iter().find(|(_, states)| {
+                    states.iter().any(|s| s.name() == name) && states.iter().any(&matches)
+                });
+                if let Some((session, _)) = found {
+                    return *session;
+                }
+                self.next_frame().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for user {}", name))
     }
 
-    pub async fn send<M: ProtobufMessage>(&mut self, typ: u16, message: &M) {
-        self.send_raw(&build_packet(typ, message).unwrap()).await;
-    }
-
-    /// Consume the client's opening Version and Authenticate frames.
-    pub async fn read_login(&mut self) -> (mumble::Version, mumble::Authenticate) {
-        (self.expect(VERSION).await, self.expect(AUTHENTICATE).await)
-    }
-
-    /// Log the client in to a server with channel `general` (id 1) and users
-    /// `pipo` (session 7) and `alice` (session 8). Returns the UserState the
-    /// client answers ServerSync with, by which time it has handled it all.
-    pub async fn sync(&mut self) -> mumble::UserState {
-        self.read_login().await;
-        self.send(CHANNEL_STATE, &channel_state(1, "general")).await;
-        self.send(USER_STATE, &user_state(7, "pipo")).await;
-        self.send(USER_STATE, &user_state(8, "alice")).await;
-        self.send(SERVER_SYNC, &mumble::ServerSync::new()).await;
-        self.expect(USER_STATE).await
-    }
-
-    pub async fn close(mut self) {
-        let _ = self.stream.shutdown().await;
+    pub async fn join(&mut self, channel_id: u32) {
+        let mut state = mumble::UserState::new();
+        state.set_session(self.session);
+        state.set_channel_id(channel_id);
+        self.send(USER_STATE, &state).await;
+        loop {
+            let seen: mumble::UserState = self.expect(USER_STATE).await;
+            if seen.session() == self.session && seen.channel_id() == channel_id {
+                return;
+            }
+        }
     }
 }

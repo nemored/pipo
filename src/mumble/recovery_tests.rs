@@ -21,41 +21,48 @@ async fn run_fails_when_the_connection_fails() {
 }
 
 #[tokio::test]
-async fn run_fails_when_the_server_closes_the_connection() {
-    let server = FakeServer::start().await;
-    let mut fx = server.client(None).await;
+async fn run_fails_when_the_server_goes_away() {
+    let mut server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let mut fx = server.client().await;
 
     let (result, ()) = tokio::join!(time::timeout(WAIT, fx.mumble.run()), async {
-        let mut session = server.accept().await;
-        session.read_login().await;
-        session.close().await;
+        peer.wait_for_user("pipo", |s| s.self_deaf()).await;
+        server.stop();
     });
 
+    // Depending on how the socket dies this is a clean close or a read error.
     let error = format!("{:#}", result.expect("run() should return").unwrap_err());
-    assert!(error.contains("closed the connection"), "{}", error);
+    assert!(
+        error.contains("closed the connection") || error.contains("Error reading"),
+        "{}",
+        error
+    );
 }
 
 #[tokio::test]
 async fn run_fails_when_the_server_rejects_the_login() {
-    let server = FakeServer::start().await;
-    let mut fx = server.client(Some("wrong")).await;
+    let server = Murmur::configured(Some("sekrit"), 30).await;
+    let mut fx = fixture(
+        server.addr.clone(),
+        Some("wrong"),
+        Some(server.cert.path_string()),
+    )
+    .await;
 
-    let (result, _session) = tokio::join!(time::timeout(WAIT, fx.mumble.run()), async {
-        let mut session = server.accept().await;
-        session.read_login().await;
-        session.send(REJECT, &mumble::Reject::new()).await;
-        session
-    });
+    let result = time::timeout(WAIT, fx.mumble.run())
+        .await
+        .expect("run() should return");
 
-    let error = format!("{:#}", result.expect("run() should return").unwrap_err());
+    let error = format!("{:#}", result.unwrap_err());
     assert!(error.contains("message type 4"), "{}", error);
     assert!(error.contains("rejected"), "{}", error);
 }
 
 #[tokio::test]
-async fn supervisor_reconnects_after_the_server_drops_it() {
-    let server = FakeServer::start().await;
-    let (address, cert) = (server.addr.to_string(), server.cert.path_string());
+async fn supervisor_reconnects_after_the_server_restarts() {
+    let mut server = Murmur::start().await;
+    let (address, cert) = (server.addr.clone(), server.cert.path_string());
     let supervisor = spawn_supervised(
         "Mumble",
         BackoffPolicy {
@@ -68,13 +75,19 @@ async fn supervisor_reconnects_after_the_server_drops_it() {
             async move { fixture(address, None, Some(cert)).await.mumble.run().await }
         },
     );
+    server
+        .peer("alice")
+        .await
+        .wait_for_user("pipo", |s| s.self_deaf())
+        .await;
 
-    let mut first = server.accept().await;
-    first.sync().await;
-    first.close().await;
+    server.restart().await;
 
     // The replacement instance logs in and syncs from scratch.
-    let mut second = server.accept().await;
-    second.sync().await;
+    server
+        .peer("alice")
+        .await
+        .wait_for_user("pipo", |s| s.self_deaf())
+        .await;
     supervisor.abort();
 }

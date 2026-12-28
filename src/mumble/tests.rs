@@ -333,6 +333,14 @@ fn split_frame_takes_whole_frames_and_refuses_oversized_ones() {
     assert!(split_frame(&mut buf).unwrap().is_none());
     assert_eq!(&buf[..], &ping[..3]);
 
+    // A frame arriving a byte at a time comes out only once it is whole.
+    let mut buf = BytesMut::new();
+    for (i, byte) in ping.iter().enumerate() {
+        buf.extend_from_slice(&[*byte]);
+        let frame = split_frame(&mut buf).unwrap();
+        assert_eq!(frame.is_some(), i + 1 == ping.len());
+    }
+
     // Refused from the header alone, before any of the payload is buffered.
     for length in [MAX_PAYLOAD as u32 + 1, u32::MAX] {
         let header = [&PING.to_be_bytes()[..], &length.to_be_bytes()[..]].concat();
