@@ -338,7 +338,14 @@ impl Mumble {
                 let message =
                     mumble::TextMessage::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_text_message_message(message).await;
+                let actor = message.actor();
+                let channel_ids = message.channel_id.clone();
+                if let Err(e) = self.handle_text_message_message(message).await {
+                    eprintln!(
+                        "Failed to relay TextMessage from actor {} to channel IDs {:?}: {:#}",
+                        actor, channel_ids, e
+                    );
+                }
             }
             12 => {
                 let message =
@@ -731,7 +738,11 @@ impl Mumble {
     }
 
     async fn insert_into_messages_table(&self) -> anyhow::Result<i64> {
-        let conn = self.pool.get().await.unwrap();
+        let conn = self
+            .pool
+            .get()
+            .await
+            .context("Couldn't get a database connection")?;
         let pipo_id = *self.pipo_id.lock().unwrap();
 
         // TODO: ugly error handling needs fixing
@@ -746,8 +757,9 @@ impl Mumble {
             .await
         {
             Ok(res) => res,
-            Err(_) => Err(anyhow!("Interact Error")),
-        }?;
+            Err(e) => Err(anyhow!("Interact Error: {}", e)),
+        }
+        .context("Couldn't insert into messages table")?;
 
         let ret = pipo_id;
         let mut pipo_id = self.pipo_id.lock().unwrap();
