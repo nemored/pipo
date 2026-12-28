@@ -243,6 +243,91 @@ async fn incoming_text_is_published_with_entities_decoded() {
     assert_eq!(*fx.pipo_id.lock().unwrap(), 2);
 }
 
+/// What the bus gets when `alice` sends `html` to `general`.
+async fn relayed(html: &str) -> Option<String> {
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let mut bus = fx.bus.subscribe();
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 1, html))
+        .await
+        .unwrap();
+
+    match bus.try_recv() {
+        Ok(Message::Text { message, .. }) => message,
+        Ok(_) => panic!("expected a Text message"),
+        Err(_) => None,
+    }
+}
+
+// Mumble text messages are HTML; the other transports expect plain text.
+
+#[tokio::test]
+async fn incoming_html_is_relayed_as_plain_text() {
+    for (html, text) in [
+        ("<b>bold</b> and <i>italic</i>", "bold and italic"),
+        ("one<br>two<br/>three<BR />four", "one\ntwo\nthree\nfour"),
+        ("<p>one</p>\n<p>two</p>", "one\ntwo"),
+        ("<ul>\n<li>a</li>\n<li>b</li>\n</ul>", "a\nb"),
+        // Line breaks in the HTML source are just white space.
+        ("<span>one\ntwo</span>", "one two"),
+        ("<pre>one\n  two</pre>", "one\n  two"),
+        ("a&nbsp;&nbsp;b", "a  b"),
+        // The wrapper Qt puts around rich text.
+        (
+            "<!DOCTYPE HTML><html><head><style type=\"text/css\">\n\
+             p, li { white-space: pre-wrap; }\n</style></head>\
+             <body><!--StartFragment--><p>hi</p></body></html>",
+            "hi",
+        ),
+        // Not markup.
+        ("1 < 2 > 0", "1 < 2 > 0"),
+        ("x <y", "x <y"),
+        ("x <y or <b>z</b>", "x <y or z"),
+        ("kept<!-- never closed <b>", "kept"),
+        ("&lt;br&gt;", "<br>"),
+    ] {
+        assert_eq!(relayed(html).await.as_deref(), Some(text), "{:?}", html);
+    }
+}
+
+#[tokio::test]
+async fn incoming_links_keep_their_address() {
+    for (html, text) in [
+        (
+            "<a href=\"https://example.org/?a=1&amp;b=2\">https://example.org/?a=1&amp;b=2</a>",
+            "https://example.org/?a=1&b=2",
+        ),
+        (
+            "see <a href='https://example.org/'><b>this</b></a>!",
+            "see this (https://example.org/)!",
+        ),
+        (
+            "<a title=\"a > b\" href=https://example.org>docs</a>",
+            "docs (https://example.org)",
+        ),
+    ] {
+        assert_eq!(relayed(html).await.as_deref(), Some(text), "{:?}", html);
+    }
+}
+
+#[tokio::test]
+async fn incoming_images_are_not_relayed_as_data() {
+    let inline = "look <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg%3D%3D\"/>";
+    assert_eq!(relayed(inline).await.as_deref(), Some("look [image]"));
+
+    let linked = "<img src=\"https://example.org/cat.png\">";
+    assert_eq!(
+        relayed(linked).await.as_deref(),
+        Some("https://example.org/cat.png")
+    );
+}
+
+#[tokio::test]
+async fn incoming_markup_with_no_text_is_not_relayed() {
+    assert_eq!(relayed("<p><br/></p>").await, None);
+}
+
 #[tokio::test]
 async fn incoming_text_for_an_unknown_channel_is_ignored() {
     let mut fx = offline().await;
@@ -469,6 +554,9 @@ fn server_addresses_are_split_into_host_and_port() {
         ("fd00::1:64738", "fd00::1", 64738),
         ("fd00::1:8080", "fd00::1", 8080),
         ("fe80::1%eth0:1234", "fe80::1%eth0", 1234),
+        ("fe80::1%eth0", "fe80::1%eth0", 64738),
+        ("fe80::1%2", "fe80::1%2", 64738),
+        ("[fe80::1%eth0]", "fe80::1%eth0", 64738),
     ] {
         assert_eq!(super::split_server_address(server).unwrap(), (host, port));
     }

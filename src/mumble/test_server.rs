@@ -360,7 +360,7 @@ impl Murmur {
         }
     }
 
-    async fn create_channel(&self, name: &str) -> u32 {
+    pub async fn create_channel(&self, name: &str) -> u32 {
         let mut admin = self.login("SuperUser", Some(SUPERUSER_PASSWORD)).await;
         let mut channel = mumble::ChannelState::new();
         channel.set_parent(0);

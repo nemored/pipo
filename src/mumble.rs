@@ -33,6 +33,7 @@ use webpki_roots;
 use crate::{Attachment, Message};
 
 mod cert_verifier;
+mod html;
 mod protocol;
 
 use crate::protos::Mumble as mumble;
@@ -106,6 +107,8 @@ pub(crate) struct Mumble {
     pipo_id: Arc<Mutex<i64>>,
     pool: Pool,
     actor_id: Option<u32>,
+    /// Whether the server has finished sending its state.
+    synced: bool,
 }
 
 impl Mumble {
@@ -156,6 +159,7 @@ impl Mumble {
             pipo_id,
             pool,
             actor_id,
+            synced: false,
         })
     }
 
@@ -336,7 +340,7 @@ impl Mumble {
                 let message =
                     mumble::ChannelState::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_channel_state_message(message).await;
+                self.handle_channel_state_message(message).await?;
             }
             8 => {
                 let message =
@@ -447,6 +451,7 @@ impl Mumble {
         &mut self,
         message: mumble::ServerSync,
     ) -> anyhow::Result<()> {
+        self.synced = true;
         let actor_id = match self.actor_id {
             Some(id) => id,
             None => return Ok(()),
@@ -473,12 +478,17 @@ impl Mumble {
         Ok(())
     }
 
-    async fn handle_channel_state_message(&mut self, mut message: mumble::ChannelState) {
+    async fn handle_channel_state_message(
+        &mut self,
+        mut message: mumble::ChannelState,
+    ) -> anyhow::Result<()> {
         let channel_id = message.channel_id();
 
         // Updates may be partial, so apply the new fields on top of the
         // stored state.
-        if let Some(previous) = self.channel_ids.remove(&channel_id) {
+        let previous = self.channel_ids.remove(&channel_id);
+        let newly_mapped = previous.is_none();
+        if let Some(previous) = previous {
             let mut merged = (*previous).clone();
             (|| merged.merge_from_bytes(&message.write_to_bytes()?))().unwrap();
             message = merged;
@@ -492,7 +502,30 @@ impl Mumble {
 
             channel.0 = Some(rc.clone());
             self.channel_ids.insert(channel_id, rc);
+
+            // Channels known at ServerSync are listened to there.
+            if newly_mapped && self.synced {
+                self.listen_to(channel_id).await?;
+            }
         }
+
+        Ok(())
+    }
+
+    async fn listen_to(&mut self, channel_id: u32) -> anyhow::Result<()> {
+        let Some(actor_id) = self.actor_id else {
+            return Ok(());
+        };
+        let mut user = mumble::UserState::new();
+        user.set_actor(actor_id);
+        user.listening_channel_add = vec![channel_id];
+        let packet = build_packet(Payload::UserState as u16, &user)?;
+
+        write_packet(self.stream.as_mut().unwrap(), &packet)
+            .await
+            .context("Failed to send PIPO's listen request to server")?;
+
+        Ok(())
     }
 
     async fn handle_channel_remove_message(&mut self, message: mumble::ChannelRemove) {
@@ -546,6 +579,11 @@ impl Mumble {
         &mut self,
         message: mumble::TextMessage,
     ) -> anyhow::Result<()> {
+        let text = html::to_plain_text(message.message());
+        if text.is_empty() {
+            return Ok(());
+        }
+
         for channel_id in message.channel_id.iter() {
             if let Some(channel) = self.channel_ids.get(&channel_id) {
                 if let Some(bus) = self.channels.get(&channel.name().to_string()) {
@@ -564,9 +602,7 @@ impl Mumble {
                         username,
                         avatar_url: None,
                         thread: None,
-                        message: Some(
-                            html_escape::decode_html_entities(message.message()).to_string(),
-                        ),
+                        message: Some(text.clone()),
                         attachments: None,
                         is_edit: false,
                         irc_flag: false,
@@ -691,7 +727,7 @@ impl Mumble {
             if is_edit { "<b>EDIT:</b> " } else { "" },
             html_escape::encode_text(&transport[..1].to_uppercase()),
             html_escape::encode_text(username),
-            html_escape::encode_text(message.ok_or(anyhow!("Action Message contains no message"))?)
+            to_html(message.ok_or(anyhow!("Action Message contains no message"))?)
         );
         let actor_id = self
             .actor_id
@@ -724,7 +760,7 @@ impl Mumble {
             html_escape::encode_text(&transport[..1].to_uppercase()),
             html_escape::encode_text(username),
             if is_edit { "<b>EDIT:</b> " } else { "" },
-            html_escape::encode_text(message.ok_or(anyhow!("TextMessage contains no message"))?)
+            to_html(message.ok_or(anyhow!("TextMessage contains no message"))?)
         );
         let actor_id = self
             .actor_id
@@ -816,6 +852,25 @@ fn print_protobuf_message<M: ProtobufMessage + std::fmt::Debug>(message: &M) {
     }
 }
 
+/// Plain text as the HTML of a Mumble message.
+fn to_html(text: &str) -> String {
+    html_escape::encode_text(text)
+        .replace("\r\n", "\n")
+        .replace(['\n', '\r'], "<br />")
+}
+
+/// Whether `address` is an IPv6 address, with or without a zone ID.
+fn is_ipv6(address: &str) -> bool {
+    let address = match address.split_once('%') {
+        // A colon after the '%' means a port follows the zone ID.
+        Some((_, zone)) if zone.is_empty() || zone.contains(':') => return false,
+        Some((address, _)) => address,
+        None => address,
+    };
+
+    address.parse::<Ipv6Addr>().is_ok()
+}
+
 /// Split the configured server address into the host and port to dial.
 ///
 /// Accepts `host`, `host:port`, a bare or bracketed IPv6 address, and
@@ -837,8 +892,7 @@ fn split_server_address(server: &str) -> anyhow::Result<(&str, u16)> {
     } else {
         match server.rsplit_once(':') {
             Some((host, port))
-                if server.parse::<Ipv6Addr>().is_err()
-                    || (host.parse::<Ipv6Addr>().is_ok() && port.parse::<u16>().is_ok()) =>
+                if !is_ipv6(server) || (is_ipv6(host) && port.parse::<u16>().is_ok()) =>
             {
                 (host, Some(port))
             }

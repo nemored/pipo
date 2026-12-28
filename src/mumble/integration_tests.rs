@@ -261,6 +261,82 @@ async fn relays_bus_text_to_mumble() {
 }
 
 #[tokio::test]
+async fn line_breaks_from_the_bus_are_kept() {
+    let server = Murmur::start().await;
+    let (mut fx, mut peer) = connected(&server).await;
+    let action = Message::Action {
+        sender: 0,
+        pipo_id: 1,
+        transport: "irc".to_string(),
+        username: "bob".to_string(),
+        avatar_url: None,
+        thread: None,
+        message: Some("waves\nbows".to_string()),
+        attachments: None,
+        is_edit: false,
+        irc_flag: false,
+    };
+
+    fx.mumble
+        .handle_pipo_message("general", bus_text(0, "bob", "one\ntwo\r\n<three>", false))
+        .await
+        .unwrap();
+    let sent: mumble::TextMessage = peer.expect(TEXT_MESSAGE).await;
+    assert!(
+        sent.message()
+            .ends_with(": one<br />two<br />&lt;three&gt;"),
+        "{}",
+        sent.message()
+    );
+
+    fx.mumble
+        .handle_pipo_message("general", action)
+        .await
+        .unwrap();
+    let sent: mumble::TextMessage = peer.expect(TEXT_MESSAGE).await;
+    assert!(
+        sent.message().ends_with("waves<br />bows</i>"),
+        "{}",
+        sent.message()
+    );
+}
+
+/// A mapped channel that appears after login must be listened to as well.
+#[tokio::test]
+async fn listens_to_a_channel_recreated_after_server_sync() {
+    let server = Murmur::start().await;
+    let mut admin = server.admin().await;
+    let mut peer = server.peer("alice").await;
+    let fx = server.client().await;
+    let mut bus = fx.bus.subscribe();
+    let _running = Running::start(fx.mumble);
+    joined(&mut peer).await;
+    let old = server.general;
+    peer.wait_for_user("pipo", |s| s.listening_channel_add.contains(&old))
+        .await;
+
+    let mut remove = crate::protos::Mumble::ChannelRemove::new();
+    remove.set_channel_id(old);
+    admin.send(CHANNEL_REMOVE, &remove).await;
+    // Murmur reuses IDs; take the old one so the new channel is told apart.
+    server.create_channel("filler").await;
+    let new = server.create_channel("general").await;
+    assert_ne!(new, old);
+
+    peer.wait_for_user("pipo", |s| s.listening_channel_add.contains(&new))
+        .await;
+    peer.send(
+        TEXT_MESSAGE,
+        &text_message(peer.session, new, "hello again"),
+    )
+    .await;
+    let Message::Text { message, .. } = next_bus_message(&mut bus).await else {
+        panic!("expected a Text message");
+    };
+    assert_eq!(message.as_deref(), Some("hello again"));
+}
+
+#[tokio::test]
 async fn large_outgoing_message_arrives_intact() {
     let server = Murmur::start().await;
     let (mut fx, mut peer) = connected(&server).await;
