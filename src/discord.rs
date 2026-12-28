@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use chrono::prelude::*;
 use deadpool_sqlite::Pool;
 use lazy_static::lazy_static;
@@ -12,6 +12,7 @@ use rusqlite::params;
 use serenity::{
     async_trait,
     builder::{CreateThread, CreateWebhook, EditMessage, EditWebhookMessage, ExecuteWebhook},
+    gateway::ShardManager,
     http::{CacheHttp, Http},
     model::{
         channel::{Channel, Message as SerenityMessage},
@@ -21,7 +22,10 @@ use serenity::{
     prelude::*,
     utils::MessageBuilder,
 };
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::{
+    sync::{broadcast, Mutex as AsyncMutex},
+    task::JoinHandle,
+};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::{Message, ThreadRef};
@@ -29,6 +33,21 @@ use crate::{Message, ThreadRef};
 const TRANSPORT_NAME: &'static str = "Discord";
 
 const VALID_CHARS: &'static str = "0123456789";
+
+/// The running gateway client. Serenity's shards run in their own tasks, so
+/// they have to be shut down explicitly or they would outlive a restart.
+struct Gateway {
+    task: JoinHandle<serenity::Result<()>>,
+    shards: Arc<ShardManager>,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.task.abort();
+        let shards = self.shards.clone();
+        tokio::spawn(async move { shards.shutdown_all().await });
+    }
+}
 
 pub(crate) struct Discord {
     transport_id: usize,
@@ -1932,18 +1951,21 @@ impl Discord {
 
         self.cache_http = Some(client.http.clone());
 
-        tokio::spawn(async move {
-            loop {
-                match client.start().await {
-                    Ok(_) => (),
-                    Err(e) => eprintln!("ERROR WITH THE DISCORD LIONT: {}", e),
-                }
-            }
-        });
+        let shards = client.shard_manager.clone();
+        let mut gateway = Gateway {
+            task: tokio::spawn(async move { client.start().await }),
+            shards,
+        };
 
         loop {
             tokio::select! {
-            stream = StreamExt::next(&mut input_buses) => {
+            result = &mut gateway.task => {
+                result
+                    .context("Discord gateway task failed")?
+                    .context("Discord gateway client failed")?;
+                return Err(anyhow!("Discord gateway client stopped"));
+            }
+            stream = StreamExt::next(&mut input_buses), if !input_buses.is_empty() => {
                 match stream {
                 Some((channel, message)) => {
                     let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel.to_string(), message) else {
@@ -2093,12 +2115,11 @@ impl Discord {
                     },
                     }
                 },
-                None => break
+                None => return Err(anyhow!("Discord lost all bus subscriptions")),
                 }
             }
             }
         }
-        Err(anyhow!("ups"))
     }
 }
 

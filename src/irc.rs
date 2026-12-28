@@ -64,6 +64,14 @@ struct ThreadPresentation {
     mode_used: &'static str,
 }
 
+/// Thread bookkeeping users can see (the reply tokens they have been shown).
+/// Clones share the same data, so it can be handed to each new instance.
+#[derive(Clone, Default)]
+pub(crate) struct ThreadState {
+    seen_thread_tokens: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    reply_tokens: Arc<Mutex<HashMap<(String, String), ReplyTokenEntry>>>,
+}
+
 pub(crate) struct IRC {
     transport_id: usize,
     config: Config,
@@ -155,11 +163,18 @@ impl IRC {
         })
     }
 
-    pub async fn connect(&mut self) -> anyhow::Result<()> {
-        loop {
-            let (client, mut irc_stream, mut input_buses) = self.connect_irc().await?;
+    pub(crate) fn with_thread_state(mut self, state: ThreadState) -> Self {
+        self.seen_thread_tokens = state.seen_thread_tokens;
+        self.reply_tokens = state.reply_tokens;
+        self
+    }
 
-            loop {
+    /// Connect and relay until the connection fails. Reconnecting is left to
+    /// the supervisor, so this only ever returns an error.
+    pub async fn connect(&mut self) -> anyhow::Result<()> {
+        let (client, mut irc_stream, mut input_buses) = self.connect_irc().await?;
+
+        loop {
                 // stupid sexy infinite loop
                 tokio::select! {
                 Some((channel, message))
@@ -285,14 +300,15 @@ impl IRC {
                         },
                     }
                     }
-                Some(message)
+                message
                     = tokio_stream::StreamExt::next(&mut irc_stream) => {
-                    if let Err(e) = message {
-                        eprintln!("IRC Error: {}", e);
-
-                        break
-                    }
-                    let message = message.unwrap();
+                    let message = match message {
+                        Some(Ok(message)) => message,
+                        Some(Err(e)) => {
+                            return Err(anyhow::Error::new(e).context("IRC connection error"))
+                        }
+                        None => return Err(anyhow!("IRC server closed the connection")),
+                    };
                     let nickname = match message.prefix {
                         Some(Prefix::Nickname(ref nickname, _, _)) => nickname.to_string(),
                         Some(Prefix::ServerName(ref servername)) => servername.to_string(),
@@ -326,9 +342,7 @@ impl IRC {
                             }
                         }
                     }
-                   else => break
                 }
-            }
         }
     }
 
@@ -1515,5 +1529,123 @@ impl Default for ThreadPresentation {
             plaintext_prefix: None,
             mode_used: "none",
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::supervisor::{spawn_supervised, BackoffPolicy};
+    use crate::test_support::TestDb;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+
+    fn instance(
+        addr: &str,
+        bus_map: &HashMap<String, broadcast::Sender<Message>>,
+        pool: Pool,
+    ) -> impl std::future::Future<Output = anyhow::Result<IRC>> {
+        let addr = addr.to_string();
+        let bus_map = bus_map.clone();
+        let mapping = HashMap::from([(Arc::new("#chan".to_string()), Arc::new("bus".to_string()))]);
+        async move {
+            IRC::new(
+                &bus_map,
+                Arc::new(Mutex::new(1)),
+                pool,
+                "pipo".to_string(),
+                addr,
+                false,
+                "",
+                &mapping,
+                ThreadPresentationMode::default(),
+                ThreadFallbackStyle::default(),
+                ThreadContextRepeat::default(),
+                0,
+                true,
+                0,
+            )
+            .await
+        }
+    }
+
+    /// Accept the next client and read until it asks to join its channel.
+    async fn accept_join(listener: &TcpListener) -> BufReader<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !line.starts_with("JOIN #chan") {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        }
+        reader
+    }
+
+    #[tokio::test]
+    async fn connect_fails_when_server_closes_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let db = TestDb::new().await;
+        let (tx, _rx) = broadcast::channel(8);
+        let bus_map = HashMap::from([("bus".to_string(), tx)]);
+        let mut irc = instance(&addr, &bus_map, db.pool.clone()).await.unwrap();
+        let client = tokio::spawn(async move { irc.connect().await });
+
+        drop(accept_join(&listener).await);
+
+        let result = tokio::time::timeout(Duration::from_secs(20), client)
+            .await
+            .expect("connect() should return once the server is gone")
+            .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn supervisor_reconnects_and_relays_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let db = TestDb::new().await;
+        let (tx, _rx) = broadcast::channel(8);
+        let bus_map = HashMap::from([("bus".to_string(), tx.clone())]);
+        let pool = db.pool.clone();
+        let policy = BackoffPolicy {
+            initial: Duration::from_millis(10),
+            max: Duration::from_millis(40),
+            factor: 2,
+            jitter: 0.0,
+            stable_after: Duration::from_secs(5),
+        };
+        let sup = spawn_supervised("IRC", policy, move || {
+            let irc = instance(&addr, &bus_map, pool.clone());
+            async move { irc.await?.connect().await }
+        });
+
+        let relayed = tokio::time::timeout(Duration::from_secs(30), async {
+            drop(accept_join(&listener).await);
+            let mut second = accept_join(&listener).await;
+            tx.send(Message::Text {
+                sender: 99,
+                pipo_id: 1,
+                transport: "Test".into(),
+                username: "tester".into(),
+                avatar_url: None,
+                thread: None,
+                message: Some("hello again".into()),
+                attachments: None,
+                is_edit: false,
+                irc_flag: false,
+            })
+            .unwrap();
+            let mut line = String::new();
+            while !line.contains("hello again") {
+                line.clear();
+                assert_ne!(second.read_line(&mut line).await.unwrap(), 0);
+            }
+        })
+        .await;
+        sup.abort();
+        relayed.expect("message should be relayed after the reconnect");
     }
 }
