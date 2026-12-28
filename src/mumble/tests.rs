@@ -270,6 +270,113 @@ async fn incoming_text_from_an_unknown_user_is_dropped_without_failing() {
     assert!(bus.try_recv().is_err());
 }
 
+// A text message that cannot be relayed must not stop the transport, but it
+// must not vanish without a trace either.
+
+#[tokio::test]
+async fn text_from_an_unknown_user_is_logged() {
+    let test = "mumble::tests::text_from_an_unknown_user_is_logged";
+    if let Some(stderr) = stderr_of_rerun(test).await {
+        assert!(
+            stderr.contains("No user found for actor ID 42"),
+            "the failure was not logged; stderr was:\n{}",
+            stderr
+        );
+        return;
+    }
+
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let _bus = fx.bus.subscribe();
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(42, 1, "hi"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_database_failure_while_relaying_is_logged() {
+    let test = "mumble::tests::a_database_failure_while_relaying_is_logged";
+    if let Some(stderr) = stderr_of_rerun(test).await {
+        assert!(
+            stderr.contains("no such table"),
+            "the failure was not logged; stderr was:\n{}",
+            stderr
+        );
+        return;
+    }
+
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let mut bus = fx.bus.subscribe();
+    fx.db
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| conn.execute("DROP TABLE messages", []))
+        .await
+        .unwrap()
+        .unwrap();
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 1, "hi"))
+        .await
+        .unwrap();
+
+    assert!(bus.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_bus_failure_while_relaying_is_logged() {
+    let test = "mumble::tests::a_bus_failure_while_relaying_is_logged";
+    if let Some(stderr) = stderr_of_rerun(test).await {
+        assert!(
+            stderr.contains("Couldn't send message"),
+            "the failure was not logged; stderr was:\n{}",
+            stderr
+        );
+        return;
+    }
+
+    // Nothing is subscribed to the bus, so publishing to it fails.
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 1, "hi"))
+        .await
+        .unwrap();
+}
+
+// `session` says whom a UserState is about; `actor` says who made the change.
+
+#[tokio::test]
+async fn user_state_is_filed_under_the_session_not_the_actor() {
+    let mut fx = offline().await;
+    for user in [user_state(7, "pipo"), user_state(8, "alice")] {
+        feed(&mut fx.mumble, USER_STATE, &user).await.unwrap();
+    }
+
+    let mute = |session, actor| {
+        let mut state = mumble::UserState::new();
+        state.set_session(session);
+        state.set_actor(actor);
+        state.set_mute(true);
+        state
+    };
+
+    // pipo mutes alice.
+    feed(&mut fx.mumble, USER_STATE, &mute(8, 7)).await.unwrap();
+    assert!(fx.mumble.users[&8].mute());
+    assert!(!fx.mumble.users[&7].mute());
+    assert_eq!(fx.mumble.actor_id, Some(7));
+
+    // alice mutes pipo: pipo's own session must not become alice's.
+    feed(&mut fx.mumble, USER_STATE, &mute(7, 8)).await.unwrap();
+    assert!(fx.mumble.users[&7].mute());
+    assert_eq!(fx.mumble.users[&7].name(), "pipo");
+    assert_eq!(fx.mumble.actor_id, Some(7));
+}
+
 #[tokio::test]
 async fn message_ids_are_persisted_and_wrap_after_40000() {
     let fx = offline().await;

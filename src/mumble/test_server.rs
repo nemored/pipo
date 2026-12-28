@@ -184,6 +184,35 @@ impl Drop for TestCert {
     }
 }
 
+/// For testing what gets logged: run the calling test again in a child process
+/// and return its stderr. In that child this returns `None`, and the test goes
+/// on to run its scenario.
+pub(super) async fn stderr_of_rerun(test: &str) -> Option<String> {
+    const SCENARIO: &str = "PIPO_TEST_SCENARIO";
+    if std::env::var(SCENARIO).as_deref() == Ok(test) {
+        return None;
+    }
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(SCENARIO, test)
+        .kill_on_drop(true)
+        .output();
+    let output = time::timeout(Duration::from_secs(60), child)
+        .await
+        .expect("the scenario hung")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "the scenario for {} did not run cleanly:\n{}\n{}",
+        test,
+        stdout,
+        stderr
+    );
+    Some(stderr)
+}
+
 /// A running Murmur with a channel `general`. Killed and cleaned up on drop.
 pub(super) struct Murmur {
     pub addr: String,
@@ -203,6 +232,15 @@ impl Murmur {
     /// `password` is the server password; `timeout` is how many seconds Murmur
     /// waits for a ping before dropping a client.
     pub async fn configured(password: Option<&str>, timeout: u32) -> Murmur {
+        Murmur::launch(password, timeout, 1024 * 1024).await
+    }
+
+    /// A server that refuses text messages longer than `limit` bytes.
+    pub async fn limiting_messages_to(limit: usize) -> Murmur {
+        Murmur::launch(None, 30, limit).await
+    }
+
+    async fn launch(password: Option<&str>, timeout: u32, message_limit: usize) -> Murmur {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -231,8 +269,8 @@ impl Murmur {
                  sslCert={dir_name}/cert.pem\n\
                  sslKey={dir_name}/key.pem\n\
                  timeout={timeout}\n\
-                 textmessagelength=1048576\n\
-                 imagemessagelength=1048576\n\
+                 textmessagelength={message_limit}\n\
+                 imagemessagelength={message_limit}\n\
                  messageburst=1000\n\
                  messagelimit=1000\n\
                  autobanAttempts=0\n\
@@ -280,6 +318,24 @@ impl Murmur {
 
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("murmur.log")).unwrap_or_default()
+    }
+
+    /// Freeze the server, so that it stops reading from its sockets.
+    pub fn pause(&self) {
+        self.signal("-STOP");
+    }
+
+    pub fn resume(&self) {
+        self.signal("-CONT");
+    }
+
+    fn signal(&self, signal: &str) {
+        let pid = self.child.as_ref().expect("Murmur is not running").id();
+        let status = Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     pub fn stop(&mut self) {
@@ -465,6 +521,11 @@ impl Peer {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for user {}", name))
+    }
+
+    /// Every UserState received so far about `session`.
+    pub fn states_of(&self, session: u32) -> &[mumble::UserState] {
+        self.users.get(&session).map_or(&[], Vec::as_slice)
     }
 
     pub async fn join(&mut self, channel_id: u32) {

@@ -284,6 +284,106 @@ async fn large_outgoing_message_arrives_intact() {
     assert!(next.message().ends_with("after"));
 }
 
+/// Send `message` while the server is not reading, so that the socket fills and
+/// a write can only take part of it, then check it arrives whole.
+async fn send_while_the_server_stalls(message: Message, ending: &str) {
+    let server = Murmur::limiting_messages_to(8_000_000).await;
+    let (mut fx, mut peer) = connected(&server).await;
+
+    server.pause();
+    let (sent, ()) = tokio::join!(
+        time::timeout(WAIT, fx.mumble.handle_pipo_message("general", message)),
+        async {
+            time::sleep(Duration::from_secs(1)).await;
+            server.resume();
+        }
+    );
+    sent.expect("sending hung").unwrap();
+
+    let received: mumble::TextMessage = peer.expect(TEXT_MESSAGE).await;
+    assert!(received.message().ends_with(ending));
+    // The padding is there once, not restarted part way through.
+    assert_eq!(received.message().matches("I!<font").count(), 1);
+    assert!(received.message().len() < 7_001_000);
+}
+
+#[tokio::test]
+async fn text_survives_a_partial_write() {
+    let body = "x".repeat(7_000_000) + "END";
+    send_while_the_server_stalls(bus_text(0, "bob", &body, false), "xEND").await;
+}
+
+#[tokio::test]
+async fn an_action_survives_a_partial_write() {
+    let action = Message::Action {
+        sender: 0,
+        pipo_id: 1,
+        transport: "irc".to_string(),
+        username: "bob".to_string(),
+        avatar_url: None,
+        thread: None,
+        message: Some("x".repeat(7_000_000) + "END"),
+        attachments: None,
+        is_edit: false,
+        irc_flag: false,
+    };
+    send_while_the_server_stalls(action, "xEND</i>").await;
+}
+
+#[tokio::test]
+async fn a_message_the_server_refuses_as_too_long_is_logged() {
+    let test = "mumble::integration_tests::a_message_the_server_refuses_as_too_long_is_logged";
+    if let Some(stderr) = stderr_of_rerun(test).await {
+        let log = stderr.to_lowercase();
+        assert!(
+            log.contains("toolong") || log.contains("too long"),
+            "nothing about the refusal was logged; stderr was:\n{}",
+            stderr
+        );
+        return;
+    }
+
+    let server = Murmur::limiting_messages_to(100).await;
+    let mut peer = server.peer("alice").await;
+    peer.join(server.general).await;
+    let fx = server.client().await;
+    let bus = fx.bus.clone();
+    let running = Running::start(fx.mumble);
+    joined(&mut peer).await;
+
+    bus.send(bus_text(0, "bob", &"x".repeat(500), false))
+        .unwrap();
+    bus.send(bus_text(0, "bob", "ok", false)).unwrap();
+
+    // Only the short one gets through, so the long one was refused.
+    let sent: mumble::TextMessage = peer.expect(TEXT_MESSAGE).await;
+    assert!(sent.message().ends_with(": ok"));
+    // Give the transport time to read the refusal, and check it survives it.
+    time::sleep(Duration::from_millis(500)).await;
+    assert!(!running.0.is_finished(), "{}", running.error().await);
+}
+
+#[tokio::test]
+async fn muting_itself_does_not_touch_other_users() {
+    let server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let _running = Running::start(server.client().await.mumble);
+
+    let pipo = joined(&mut peer).await;
+
+    // The change is about pipo (`session`) and was made by pipo (`actor`).
+    let muted = peer
+        .states_of(pipo)
+        .iter()
+        .find(|s| s.self_mute())
+        .expect("pipo never muted itself");
+    assert_eq!((muted.session(), muted.actor()), (pipo, pipo));
+    assert!(!peer
+        .states_of(peer.session)
+        .iter()
+        .any(|s| s.self_mute() || s.self_deaf()));
+}
+
 #[tokio::test]
 async fn port_defaults_to_64738() {
     let mut fx = fixture("127.0.0.1".to_string(), None, None).await;
