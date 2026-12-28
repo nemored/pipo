@@ -233,7 +233,6 @@ async fn sending_fails_without_a_session_or_channel_id() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: ChannelState is never stored, so nothing is relayed to the bus"]
 async fn relays_mumble_text_to_the_bus() {
     let server = FakeServer::start().await;
     let fx = server.client(None).await;
@@ -258,7 +257,6 @@ async fn relays_mumble_text_to_the_bus() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: ChannelState is never stored, so bus messages have no destination"]
 async fn relays_bus_text_to_mumble() {
     let server = FakeServer::start().await;
     let fx = server.client(None).await;
@@ -303,13 +301,11 @@ async fn split_frame_is_reassembled(at: usize) {
 }
 
 #[tokio::test]
-#[ignore = "known bug: run() panics when a frame spans two reads"]
 async fn frame_split_in_the_payload_is_reassembled() {
     split_frame_is_reassembled(20).await;
 }
 
 #[tokio::test]
-#[ignore = "known bug: run() panics when a header spans two reads"]
 async fn frame_split_in_the_header_is_reassembled() {
     split_frame_is_reassembled(3).await;
 }
@@ -334,7 +330,6 @@ async fn large_outgoing_message_arrives_intact() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: a server without a port is dialled as-is instead of on 64738"]
 async fn port_defaults_to_64738() {
     let mut fx = fixture("127.0.0.1".to_string(), None, None).await;
 

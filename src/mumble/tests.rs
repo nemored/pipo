@@ -142,7 +142,6 @@ async fn partial_user_state_updates_keep_the_known_name() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: the stored UserState is merged over the update, so old values win"]
 async fn user_state_updates_replace_old_values() {
     let mut fx = offline().await;
     feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice"))
@@ -170,7 +169,6 @@ async fn user_remove_forgets_the_user() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: ChannelState is never stored, so no channel ever gets an ID"]
 async fn channel_state_records_a_mapped_channel() {
     let mut fx = offline().await;
     feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(1, "general"))
@@ -317,7 +315,6 @@ async fn malformed_payload_is_an_error() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: unlisted message types hit unimplemented!() and panic"]
 async fn unknown_message_types_are_ignored() {
     let mut fx = offline().await;
     // 26 is PluginDataTransmission.

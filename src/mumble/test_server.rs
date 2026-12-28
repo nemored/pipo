@@ -272,14 +272,20 @@ impl Session {
 
     /// The next frame, which must be of type `typ`; pings are skipped.
     pub async fn expect<M: ProtobufMessage>(&mut self, typ: u16) -> M {
-        loop {
-            let (got, payload) = self.read_frame().await;
-            if got == PING && typ != PING {
-                continue;
+        // One deadline for the whole wait: the transport's pings arrive often
+        // enough to keep restarting the timeout on each single read.
+        time::timeout(WAIT, async {
+            loop {
+                let (got, payload) = self.read_frame().await;
+                if got == PING && typ != PING {
+                    continue;
+                }
+                assert_eq!(got, typ, "unexpected frame type");
+                return M::parse_from_bytes(&payload).unwrap();
             }
-            assert_eq!(got, typ, "unexpected frame type");
-            return M::parse_from_bytes(&payload).unwrap();
-        }
+        })
+        .await
+        .expect("timed out waiting for a frame")
     }
 
     pub async fn send_raw(&mut self, bytes: &[u8]) {
