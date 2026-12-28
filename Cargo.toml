@@ -45,5 +45,6 @@ protobuf-codegen = "3.7.2"
 protoc-bin-vendored = "3.2.0"
 
 [dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 # `test-util` gives the supervisor tests a paused, auto-advancing clock.
 tokio = { version = "1.43", features = ["full", "test-util"] }

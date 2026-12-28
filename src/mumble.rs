@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     convert::TryInto,
     io::SeekFrom,
+    net::Ipv6Addr,
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +14,7 @@ use protobuf::Message as ProtobufMessage;
 use rusqlite::params;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::broadcast,
     time::{self, Duration},
@@ -32,14 +33,28 @@ use webpki_roots;
 use crate::{Attachment, Message};
 
 mod cert_verifier;
+mod html;
 mod protocol;
 
 use crate::protos::Mumble as mumble;
 use cert_verifier::MumbleCertVerifier;
 
 const TRANSPORT_NAME: &'static str = "Mumble";
+const DEFAULT_PORT: u16 = 64738;
 
-const MAX_PAYLOAD: usize = 8 * 1024 * 1024 + 6;
+// Type (u16) and payload length (u32), both big-endian.
+const HEADER_LEN: usize = 6;
+// The protocol caps a message's payload at 8 MiB - 1.
+const MAX_PAYLOAD: usize = 8 * 1024 * 1024 - 1;
+const READ_CHUNK: usize = 16 * 1024;
+// How long one packet may take to send. Matches how long Murmur waits for a
+// ping by default, after which it has dropped us anyway.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+// Reaching the server and finishing the TLS handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// Silence this long means the server is gone: it answers each of our pings,
+// which go out every 10 seconds.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MUMBLE_VERSION: u32 = 1 << 16 | 4 << 8 | 0;
 
 enum Payload {
@@ -92,6 +107,8 @@ pub(crate) struct Mumble {
     pipo_id: Arc<Mutex<i64>>,
     pool: Pool,
     actor_id: Option<u32>,
+    /// Whether the server has finished sending its state.
+    synced: bool,
 }
 
 impl Mumble {
@@ -142,13 +159,12 @@ impl Mumble {
             pipo_id,
             pool,
             actor_id,
+            synced: false,
         })
     }
 
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let mut read_buf = BytesMut::new();
-        read_buf.resize(MAX_PAYLOAD, 0);
-        let mut message = BytesMut::new();
         let mut input_buses = StreamMap::new();
         for (channel_name, (_, channel)) in self.channels.iter() {
             input_buses.insert(
@@ -161,35 +177,34 @@ impl Mumble {
             .context("Failed to connect to Mumble server")?;
 
         let mut timer = time::interval(Duration::from_secs(10));
+        let mut last_read = time::Instant::now();
         loop {
+            // Bytes of an incomplete frame stay in `read_buf` until the rest
+            // arrives. `read_buf()` is cancel safe, so losing the race to
+            // another branch drops nothing.
+            read_buf.reserve(READ_CHUNK);
             tokio::select! {
-                ret = self.stream.as_mut().unwrap().read(&mut read_buf) => {
+                // `timeout_at()` tries the read before looking at the clock, so
+                // data that arrived while another branch ran still counts.
+                ret = time::timeout_at(
+                    last_read + READ_TIMEOUT,
+                    self.stream.as_mut().unwrap().read_buf(&mut read_buf),
+                ) => {
+                    let ret = ret.map_err(|_| {
+                        anyhow!("Nothing received from Mumble server for {:?}", READ_TIMEOUT)
+                    })?;
                     match ret {
                         Ok(ret) => {
+                            last_read = time::Instant::now();
                             if ret == 0 {
                                 return Err(anyhow!("Mumble server closed the connection"));
                             }
-                            read_buf.truncate(ret);
-                            while read_buf.len() > 0 {
-                                if message.len() > 0 {
-                                    message.unsplit(read_buf);
-                                    read_buf = message;
-                                }
-                                let len = read_be_u32(&read_buf[2..6]) as usize + 6;
-                                if len > read_buf.len() {
-                                    read_buf.resize(len - read_buf.len(), 0);
-                                    message = read_buf.split_to(len);
-
-                                    break;
-                                }
-                                message = read_buf.split_to(len);
+                            while let Some(message) = split_frame(&mut read_buf)? {
                                 self.handle_protobuf_message(&message).await.with_context(|| {
                                     format!("Failed to handle Mumble message type {}",
                                             read_be_u16(&message[..2]))
                                 })?;
-                                message.truncate(0);
                             }
-                            read_buf.resize(MAX_PAYLOAD, 0);
                         },
                         Err(e) => {
                             return Err(anyhow::Error::new(e)
@@ -206,6 +221,8 @@ impl Mumble {
                     };
                     match self.handle_pipo_message(&channel, message).await {
                         Ok(_) => (),
+                        // The connection is no longer usable.
+                        Err(e) if e.is::<WriteFailed>() => return Err(e),
                         Err(e) => {
                             eprintln!("Error handling PIPO Message: {}", e);
                         }
@@ -242,16 +259,20 @@ impl Mumble {
                 .with_no_client_auth();
         }
         let config = TlsConnector::from(Arc::new(config));
-        let (hostname, port) = self
-            .server
-            .split_once(":")
-            .or(Some((&self.server, "64738")))
-            .unwrap();
-        let dns_name = ServerName::try_from(hostname.to_string())?;
-        let socket = TcpStream::connect(self.server.as_ref())
-            .await
-            .context("Failed to connect to the TCP socket")?;
-        let mut stream = config.connect(dns_name, socket).await?;
+        let (hostname, port) = split_server_address(&self.server)?;
+        // An IPv6 zone ID only matters for dialing; TLS names cannot carry one.
+        let tls_name = hostname.split('%').next().unwrap_or(hostname);
+        let dns_name = ServerName::try_from(tls_name.to_string())?;
+        let mut stream = time::timeout(CONNECT_TIMEOUT, async {
+            let socket = TcpStream::connect((hostname, port))
+                .await
+                .context("Failed to connect to the TCP socket")?;
+            let stream = config.connect(dns_name, socket).await?;
+
+            anyhow::Ok(stream)
+        })
+        .await
+        .map_err(|_| anyhow!("Timed out connecting after {:?}", CONNECT_TIMEOUT))??;
         let mut message = mumble::Version::new();
         message.set_version(MUMBLE_VERSION);
         message.set_release(String::from("PIPO"));
@@ -268,14 +289,8 @@ impl Mumble {
         let mut authenticate = vec![0, 2];
         authenticate.extend_from_slice(&(message.compute_size() as u32).to_be_bytes());
         message.write_to_vec(&mut authenticate)?;
-        let mut bytes_sent = 0;
-        while bytes_sent < version.len() {
-            bytes_sent += stream.write(&version).await?;
-        }
-        bytes_sent = 0;
-        while bytes_sent < authenticate.len() {
-            bytes_sent += stream.write(&authenticate).await?;
-        }
+        write_packet(&mut stream, &version).await?;
+        write_packet(&mut stream, &authenticate).await?;
         self.stream = Some(stream);
 
         Ok(())
@@ -313,7 +328,7 @@ impl Mumble {
                 let message =
                     mumble::ServerSync::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_server_sync_message(message).await;
+                self.handle_server_sync_message(message).await?;
             }
             6 => {
                 let message =
@@ -325,7 +340,7 @@ impl Mumble {
                 let message =
                     mumble::ChannelState::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_channel_state_message(message).await;
+                self.handle_channel_state_message(message).await?;
             }
             8 => {
                 let message =
@@ -347,12 +362,20 @@ impl Mumble {
                 let message =
                     mumble::TextMessage::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_text_message_message(message).await;
+                let actor = message.actor();
+                let channel_ids = message.channel_id.clone();
+                if let Err(e) = self.handle_text_message_message(message).await {
+                    eprintln!(
+                        "Failed to relay TextMessage from actor {} to channel IDs {:?}: {:#}",
+                        actor, channel_ids, e
+                    );
+                }
             }
             12 => {
                 let message =
                     mumble::PermissionDenied::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
-                print_protobuf_message(&message);
+                // Carries no message content, so it is safe to log whole.
+                eprintln!("Mumble server denied a request: {:?}", message);
             }
             13 => {
                 let message = mumble::ACL::parse_from_bytes(&buffer[OFFSET..length + OFFSET])?;
@@ -417,16 +440,21 @@ impl Mumble {
                     mumble::SuggestConfig::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
             }
-            _ => unimplemented!(),
+            // Message types we don't know about are ignored.
+            _ => (),
         }
 
         Ok(())
     }
 
-    async fn handle_server_sync_message(&mut self, message: mumble::ServerSync) {
+    async fn handle_server_sync_message(
+        &mut self,
+        message: mumble::ServerSync,
+    ) -> anyhow::Result<()> {
+        self.synced = true;
         let actor_id = match self.actor_id {
             Some(id) => id,
-            None => return,
+            None => return Ok(()),
         };
         let mut user = mumble::UserState::new();
         user.set_actor(actor_id);
@@ -439,42 +467,78 @@ impl Mumble {
             Err(e) => {
                 eprintln!("failed to build packet: {}", e);
 
-                return;
+                return Ok(());
             }
         };
-        let mut bytes_sent = 0;
 
-        while bytes_sent < packet.len() {
-            match self.stream.as_mut().unwrap().write(&packet).await {
-                Ok(b) => bytes_sent += b,
-                Err(e) => {
-                    eprintln!("failed to send PIPO's UserState to server: {}", e);
+        write_packet(self.stream.as_mut().unwrap(), &packet)
+            .await
+            .context("Failed to send PIPO's UserState to server")?;
 
-                    return;
-                }
-            }
-        }
+        Ok(())
     }
 
-    async fn handle_channel_state_message(&mut self, mut message: mumble::ChannelState) {
-        let name = message.name().to_string();
+    async fn handle_channel_state_message(
+        &mut self,
+        mut message: mumble::ChannelState,
+    ) -> anyhow::Result<()> {
         let channel_id = message.channel_id();
 
-        if let Some(mut channel) = self.channels.get_mut(&name) {
-            if let Some(channel) = self.channel_ids.get(&channel_id) {
-                (|| message.merge_from_bytes(&channel.write_to_bytes()?))().unwrap();
-            }
+        // Updates may be partial, so apply the new fields on top of the
+        // stored state.
+        let previous = self.channel_ids.remove(&channel_id);
+        let newly_mapped = previous.is_none();
+        if let Some(previous) = previous {
+            let mut merged = (*previous).clone();
+            (|| merged.merge_from_bytes(&message.write_to_bytes()?))().unwrap();
+            message = merged;
 
+            // The channel may have been renamed.
+            self.unmap_channel(&previous);
+        }
+
+        if let Some(channel) = self.channels.get_mut(&message.name().to_string()) {
             let rc = Arc::new(message);
 
-            self.channel_ids.remove(&channel_id);
-            channel.0 = None;
+            channel.0 = Some(rc.clone());
+            self.channel_ids.insert(channel_id, rc);
+
+            // Channels known at ServerSync are listened to there.
+            if newly_mapped && self.synced {
+                self.listen_to(channel_id).await?;
+            }
         }
+
+        Ok(())
+    }
+
+    async fn listen_to(&mut self, channel_id: u32) -> anyhow::Result<()> {
+        let Some(actor_id) = self.actor_id else {
+            return Ok(());
+        };
+        let mut user = mumble::UserState::new();
+        user.set_actor(actor_id);
+        user.listening_channel_add = vec![channel_id];
+        let packet = build_packet(Payload::UserState as u16, &user)?;
+
+        write_packet(self.stream.as_mut().unwrap(), &packet)
+            .await
+            .context("Failed to send PIPO's listen request to server")?;
+
+        Ok(())
     }
 
     async fn handle_channel_remove_message(&mut self, message: mumble::ChannelRemove) {
         if let Some(channel) = self.channel_ids.remove(&message.channel_id()) {
-            if let Some(mut channel) = self.channels.get_mut(&channel.name().to_string()) {
+            self.unmap_channel(&channel);
+        }
+    }
+
+    // Channel names are only unique among siblings, so leave the mapping alone
+    // if it now refers to a different channel ID.
+    fn unmap_channel(&mut self, state: &mumble::ChannelState) {
+        if let Some(channel) = self.channels.get_mut(&state.name().to_string()) {
+            if channel.0.as_ref().map(|c| c.channel_id()) == Some(state.channel_id()) {
                 channel.0 = None;
             }
         }
@@ -484,8 +548,16 @@ impl Mumble {
         // Use the session ID as the actor index because ???
         let session = message.session();
 
-        if let Some(user) = self.users.get(&session) {
-            (|| message.merge_from_bytes(&user.write_to_bytes()?))().unwrap();
+        // Updates are partial, so merge the update over the stored state.
+        if let Some(mut user) = self.users.remove(&session) {
+            // Merging appends repeated fields. These are one-off requests
+            // rather than state, so don't accumulate them.
+            user.temporary_access_tokens.clear();
+            user.listening_channel_add.clear();
+            user.listening_channel_remove.clear();
+
+            (|| user.merge_from_bytes(&message.write_to_bytes()?))().unwrap();
+            message = user;
         }
 
         self.users.insert(session, message);
@@ -507,6 +579,11 @@ impl Mumble {
         &mut self,
         message: mumble::TextMessage,
     ) -> anyhow::Result<()> {
+        let text = html::to_plain_text(message.message());
+        if text.is_empty() {
+            return Ok(());
+        }
+
         for channel_id in message.channel_id.iter() {
             if let Some(channel) = self.channel_ids.get(&channel_id) {
                 if let Some(bus) = self.channels.get(&channel.name().to_string()) {
@@ -525,9 +602,7 @@ impl Mumble {
                         username,
                         avatar_url: None,
                         thread: None,
-                        message: Some(
-                            html_escape::decode_html_entities(message.message()).to_string(),
-                        ),
+                        message: Some(text.clone()),
                         attachments: None,
                         is_edit: false,
                         irc_flag: false,
@@ -546,11 +621,7 @@ impl Mumble {
     async fn send_ping(&mut self) -> anyhow::Result<()> {
         let message = mumble::Ping::new();
         let packet = build_packet(Payload::Ping as u16, &message)?;
-        let mut bytes_sent = 0;
-
-        while bytes_sent < packet.len() {
-            bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-        }
+        write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
         Ok(())
     }
@@ -656,7 +727,7 @@ impl Mumble {
             if is_edit { "<b>EDIT:</b> " } else { "" },
             html_escape::encode_text(&transport[..1].to_uppercase()),
             html_escape::encode_text(username),
-            html_escape::encode_text(message.ok_or(anyhow!("Action Message contains no message"))?)
+            to_html(message.ok_or(anyhow!("Action Message contains no message"))?)
         );
         let actor_id = self
             .actor_id
@@ -667,11 +738,7 @@ impl Mumble {
             message.channel_id = Vec::from([channel_id.channel_id()]);
             message.set_message(message_text);
             let packet = build_packet(Payload::TextMessage as u16, &message)?;
-            let mut bytes_sent = 0;
-
-            while bytes_sent < packet.len() {
-                bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-            }
+            write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
             return Ok(());
         }
@@ -693,7 +760,7 @@ impl Mumble {
             html_escape::encode_text(&transport[..1].to_uppercase()),
             html_escape::encode_text(username),
             if is_edit { "<b>EDIT:</b> " } else { "" },
-            html_escape::encode_text(message.ok_or(anyhow!("TextMessage contains no message"))?)
+            to_html(message.ok_or(anyhow!("TextMessage contains no message"))?)
         );
         let actor_id = self
             .actor_id
@@ -704,11 +771,7 @@ impl Mumble {
             message.channel_id = Vec::from([channel_id.channel_id()]);
             message.set_message(message_text);
             let packet = build_packet(Payload::TextMessage as u16, &message)?;
-            let mut bytes_sent = 0;
-
-            while bytes_sent < packet.len() {
-                bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-            }
+            write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
             return Ok(());
         }
@@ -717,7 +780,11 @@ impl Mumble {
     }
 
     async fn insert_into_messages_table(&self) -> anyhow::Result<i64> {
-        let conn = self.pool.get().await.unwrap();
+        let conn = self
+            .pool
+            .get()
+            .await
+            .context("Couldn't get a database connection")?;
         let pipo_id = *self.pipo_id.lock().unwrap();
 
         // TODO: ugly error handling needs fixing
@@ -732,8 +799,9 @@ impl Mumble {
             .await
         {
             Ok(res) => res,
-            Err(_) => Err(anyhow!("Interact Error")),
-        }?;
+            Err(e) => Err(anyhow!("Interact Error: {}", e)),
+        }
+        .context("Couldn't insert into messages table")?;
 
         let ret = pipo_id;
         let mut pipo_id = self.pipo_id.lock().unwrap();
@@ -744,6 +812,28 @@ impl Mumble {
 
         Ok(ret)
     }
+}
+
+/// Takes the first whole frame, header included, off the front of `buf`.
+/// Returns `None` until all of it has arrived.
+fn split_frame(buf: &mut BytesMut) -> anyhow::Result<Option<BytesMut>> {
+    if buf.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let length = read_be_u32(&buf[2..HEADER_LEN]) as usize;
+    if length > MAX_PAYLOAD {
+        return Err(anyhow!(
+            "Mumble message type {} is too long: {} bytes (limit {})",
+            read_be_u16(&buf[..2]),
+            length,
+            MAX_PAYLOAD
+        ));
+    }
+    if buf.len() < HEADER_LEN + length {
+        return Ok(None);
+    }
+
+    Ok(Some(buf.split_to(HEADER_LEN + length)))
 }
 
 fn read_be_u16(input: &[u8]) -> u16 {
@@ -762,6 +852,95 @@ fn print_protobuf_message<M: ProtobufMessage + std::fmt::Debug>(message: &M) {
     }
 }
 
+/// Plain text as the HTML of a Mumble message.
+fn to_html(text: &str) -> String {
+    html_escape::encode_text(text)
+        .replace("\r\n", "\n")
+        .replace(['\n', '\r'], "<br />")
+}
+
+/// Whether `address` is an IPv6 address, with or without a zone ID.
+fn is_ipv6(address: &str) -> bool {
+    let address = match address.split_once('%') {
+        // A colon after the '%' means a port follows the zone ID.
+        Some((_, zone)) if zone.is_empty() || zone.contains(':') => return false,
+        Some((address, _)) => address,
+        None => address,
+    };
+
+    address.parse::<Ipv6Addr>().is_ok()
+}
+
+/// Split the configured server address into the host and port to dial.
+///
+/// Accepts `host`, `host:port`, a bare or bracketed IPv6 address, and
+/// `[address]:port`. An unbracketed address whose last group can be read as a
+/// port (`fd00::1:8080`) is read that way; bracket it to say otherwise.
+fn split_server_address(server: &str) -> anyhow::Result<(&str, u16)> {
+    let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .with_context(|| format!("Missing ']' in server address '{}'", server))?;
+        if rest.is_empty() {
+            (host, None)
+        } else {
+            let port = rest
+                .strip_prefix(':')
+                .with_context(|| format!("Expected ':port' after ']' in '{}'", server))?;
+            (host, Some(port))
+        }
+    } else {
+        match server.rsplit_once(':') {
+            Some((host, port))
+                if !is_ipv6(server) || (is_ipv6(host) && port.parse::<u16>().is_ok()) =>
+            {
+                (host, Some(port))
+            }
+            _ => (server, None),
+        }
+    };
+    let port = match port {
+        Some(port) => port
+            .parse()
+            .with_context(|| format!("Invalid port in server address '{}'", server))?,
+        None => DEFAULT_PORT,
+    };
+
+    Ok((host, port))
+}
+
+/// A write to the server failed or stalled, possibly part way through a packet,
+/// so the connection cannot be used again.
+#[derive(Debug)]
+struct WriteFailed(std::io::Error);
+
+impl std::fmt::Display for WriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for WriteFailed {}
+
+// Writes the whole packet and flushes it, since the TLS stream buffers. Not
+// cancel safe.
+async fn write_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    packet: &[u8],
+) -> Result<(), WriteFailed> {
+    let write = async {
+        writer.write_all(packet).await?;
+        writer.flush().await
+    };
+    match time::timeout(WRITE_TIMEOUT, write).await {
+        Ok(result) => result.map_err(WriteFailed),
+        Err(_) => Err(WriteFailed(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("Timed out writing to the server after {:?}", WRITE_TIMEOUT),
+        ))),
+    }
+}
+
 fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec<u8>> {
     let mut packet = Vec::new();
 
@@ -773,39 +952,10 @@ fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec
 }
 
 #[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    use crate::test_support::TestDb;
-
-    /// Reconnecting is the supervisor's job, so a failed connection must end
-    /// `run()` rather than being retried inside it.
-    #[tokio::test]
-    async fn run_fails_when_the_connection_fails() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = tokio::spawn(async move { drop(listener.accept().await) });
-        let db = TestDb::new().await;
-        let mut mumble = Mumble::new(
-            0,
-            Arc::new(addr),
-            Arc::new(None),
-            Arc::new("pipo".to_string()),
-            Arc::new(None),
-            Arc::new(None),
-            None,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            Arc::new(Mutex::new(1)),
-            db.pool.clone(),
-        )
-        .await
-        .unwrap();
-
-        let result = time::timeout(Duration::from_secs(20), mumble.run())
-            .await
-            .expect("run() should return");
-        assert!(format!("{:#}", result.unwrap_err()).contains("Failed to connect"));
-        server.await.unwrap();
-    }
-}
+mod integration_tests;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod tests;

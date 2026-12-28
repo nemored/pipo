@@ -51,7 +51,8 @@ jobs:
     steps:
       - uses: actions/checkout@v3
       - name: install_deps
-        run: sudo apt install -y protobuf-compiler libsqlite3-dev libssl-dev
+        # mumble-server: the Mumble tests run against a real Murmur.
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libsqlite3-dev libssl-dev mumble-server
       - name: build
         run: cargo build --locked --verbose
 
@@ -97,7 +98,7 @@ jobs:
 
   transport-recovery:
     # Exercises the transport supervisor (src/supervisor.rs) and the Slack,
-    # Rachni, IRC and Mumble transports against synthetic servers that fail in scripted ways:
+    # Rachni, IRC and Mumble transports against synthetic servers (Mumble: a real Murmur) that fail in scripted ways:
     # HTTP 5xx, garbage bodies, dropped/hung connections, websocket closes,
     # silent half-open sockets, Slack disconnect envelopes, panics.
     # The same tests also run in the `build` job; this job repeats them to
@@ -108,7 +109,8 @@ jobs:
       - uses: actions/checkout@v3
 
       - name: install_deps
-        run: sudo apt install -y protobuf-compiler libsqlite3-dev libssl-dev
+        # mumble-server: the Mumble tests run against a real Murmur.
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libsqlite3-dev libssl-dev mumble-server
 
       - name: build tests
         run: cargo test --locked --no-run
@@ -121,7 +123,7 @@ jobs:
             echo "::group::recovery run $i"
             cargo test --locked --lib -- --nocapture --test-threads=4 \
               supervisor:: rachni::tests slack::recovery_tests \
-              irc::recovery_tests mumble::recovery_tests \
+              irc::recovery_tests mumble:: \
               2>&1 | tee "recovery-logs/run-$i.log"
             echo "::endgroup::"
           done
