@@ -121,7 +121,7 @@ jobs:
             echo "::group::recovery run $i"
             cargo test --locked --lib -- --nocapture --test-threads=4 \
               supervisor:: rachni::tests slack::recovery_tests \
-              irc::recovery_tests mumble::recovery_tests \
+              irc::recovery_tests mumble:: \
               2>&1 | tee "recovery-logs/run-$i.log"
             echo "::endgroup::"
           done

@@ -72,4 +72,4 @@ Every transport (Slack, Discord, IRC, Mumble and Rachni) runs under a supervisor
 - Messages published on a bus while a transport is down are not replayed.
 - Slack additionally treats 3 minutes of websocket silence (no frames, not even pings) as a dead connection.
 - IRC reply tokens survive an IRC reconnect (not a restart of pipo).
-- Tests: =cargo test supervisor:: rachni::tests slack::recovery_tests irc::recovery_tests mumble::recovery_tests=. They run against in-process fake servers and also run in the =transport-recovery= CI job.
+- Tests: =cargo test supervisor:: rachni::tests slack::recovery_tests irc::recovery_tests mumble::=. They run against in-process fake servers and also run in the =transport-recovery= CI job.

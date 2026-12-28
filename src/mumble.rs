@@ -773,39 +773,10 @@ fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec
 }
 
 #[cfg(test)]
-mod recovery_tests {
-    use super::*;
-    use crate::test_support::TestDb;
-
-    /// Reconnecting is the supervisor's job, so a failed connection must end
-    /// `run()` rather than being retried inside it.
-    #[tokio::test]
-    async fn run_fails_when_the_connection_fails() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = tokio::spawn(async move { drop(listener.accept().await) });
-        let db = TestDb::new().await;
-        let mut mumble = Mumble::new(
-            0,
-            Arc::new(addr),
-            Arc::new(None),
-            Arc::new("pipo".to_string()),
-            Arc::new(None),
-            Arc::new(None),
-            None,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            Arc::new(Mutex::new(1)),
-            db.pool.clone(),
-        )
-        .await
-        .unwrap();
-
-        let result = time::timeout(Duration::from_secs(20), mumble.run())
-            .await
-            .expect("run() should return");
-        assert!(format!("{:#}", result.unwrap_err()).contains("Failed to connect"));
-        server.await.unwrap();
-    }
-}
+mod integration_tests;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod tests;

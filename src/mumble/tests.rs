@@ -1,0 +1,293 @@
+//! Unit tests: framing helpers, certificate pinning and the handlers for
+//! server messages, with no network involved.
+
+use tokio_rustls::rustls::{
+    client::danger::ServerCertVerifier,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+
+use super::test_server::*;
+use super::*;
+
+/// A transport that is never connected.
+async fn offline() -> Fixture {
+    fixture("127.0.0.1:1".to_string(), None, None).await
+}
+
+async fn feed<M: ProtobufMessage>(mumble: &mut Mumble, typ: u16, message: &M) -> anyhow::Result<()> {
+    let packet = build_packet(typ, message).unwrap();
+    mumble.handle_protobuf_message(&packet).await
+}
+
+/// Make channel `general` (id 1) and user `alice` (session 8) known, without
+/// going through the ChannelState handler.
+fn know_general_and_alice(mumble: &mut Mumble) {
+    mumble
+        .channel_ids
+        .insert(1, Arc::new(channel_state(1, "general")));
+    mumble.users.insert(8, user_state(8, "alice"));
+}
+
+#[test]
+fn build_packet_prefixes_big_endian_type_and_length() {
+    let message = text_message(7, 1, &"x".repeat(300));
+    let packet = build_packet(TEXT_MESSAGE, &message).unwrap();
+
+    assert_eq!(read_be_u16(&packet[..2]), TEXT_MESSAGE);
+    assert_eq!(read_be_u32(&packet[2..6]) as usize, packet.len() - 6);
+    assert_eq!(
+        mumble::TextMessage::parse_from_bytes(&packet[6..]).unwrap(),
+        message
+    );
+}
+
+#[test]
+fn payload_discriminants_match_the_protocol() {
+    assert_eq!(Payload::Ping as u16, PING);
+    assert_eq!(Payload::UserState as u16, USER_STATE);
+    assert_eq!(Payload::TextMessage as u16, TEXT_MESSAGE);
+    assert_eq!(Payload::SuggestConfig as u16, 25);
+}
+
+#[test]
+fn integers_are_read_big_endian_from_the_front() {
+    assert_eq!(read_be_u16(&[0x01, 0x02, 0xff]), 0x0102);
+    assert_eq!(read_be_u32(&[0x01, 0x02, 0x03, 0x04, 0xff]), 0x0102_0304);
+}
+
+#[test]
+fn pinned_verifier_accepts_only_the_pinned_certificate() {
+    let pinned = CertificateDer::from(vec![1, 2, 3]);
+    let other = CertificateDer::from(vec![1, 2, 4]);
+    let verifier = MumbleCertVerifier::new(pinned.clone());
+    let name = ServerName::try_from("localhost").unwrap();
+    let verify = |cert: &CertificateDer<'_>| {
+        verifier.verify_server_cert(cert, &[], &name, &[], UnixTime::now())
+    };
+
+    assert!(verify(&pinned).is_ok());
+    let error = verify(&other).unwrap_err().to_string();
+    assert!(error.contains("does not match"), "{}", error);
+}
+
+#[tokio::test]
+async fn channels_mapped_to_unknown_buses_are_dropped() {
+    let db = crate::test_support::TestDb::new().await;
+    let (bus, _) = broadcast::channel(1);
+    let mapping = HashMap::from([
+        (Arc::new("general".to_string()), Arc::new("main".to_string())),
+        (Arc::new("lost".to_string()), Arc::new("nowhere".to_string())),
+    ]);
+    let mumble = Mumble::new(
+        0,
+        Arc::new("127.0.0.1:1".to_string()),
+        Arc::new(None),
+        Arc::new("pipo".to_string()),
+        Arc::new(None),
+        Arc::new(None),
+        Some("hello"),
+        &HashMap::from([("main".to_string(), bus)]),
+        &mapping,
+        &HashMap::new(),
+        Arc::new(Mutex::new(1)),
+        db.pool.clone(),
+    )
+    .await
+    .unwrap();
+
+    let names: Vec<&str> = mumble.channels.keys().map(|k| k.as_str()).collect();
+    assert_eq!(names, ["general"]);
+    assert_eq!(mumble.comment.as_deref(), Some("hello"));
+}
+
+#[tokio::test]
+async fn own_session_is_learned_from_the_matching_nickname() {
+    let mut fx = offline().await;
+
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+    assert_eq!(fx.mumble.actor_id, None);
+    feed(&mut fx.mumble, USER_STATE, &user_state(7, "pipo")).await.unwrap();
+    assert_eq!(fx.mumble.actor_id, Some(7));
+    assert_eq!(fx.mumble.users.len(), 2);
+}
+
+#[tokio::test]
+async fn partial_user_state_updates_keep_the_known_name() {
+    let mut fx = offline().await;
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+
+    let mut update = mumble::UserState::new();
+    update.set_session(8);
+    update.set_self_mute(true);
+    feed(&mut fx.mumble, USER_STATE, &update).await.unwrap();
+
+    assert_eq!(fx.mumble.users[&8].name(), "alice");
+    assert!(fx.mumble.users[&8].self_mute());
+}
+
+#[tokio::test]
+#[ignore = "known bug: the stored UserState is merged over the update, so old values win"]
+async fn user_state_updates_replace_old_values() {
+    let mut fx = offline().await;
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alicia")).await.unwrap();
+
+    assert_eq!(fx.mumble.users[&8].name(), "alicia");
+}
+
+#[tokio::test]
+async fn user_remove_forgets_the_user() {
+    let mut fx = offline().await;
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+
+    let mut remove = mumble::UserRemove::new();
+    remove.set_session(8);
+    feed(&mut fx.mumble, USER_REMOVE, &remove).await.unwrap();
+
+    assert!(fx.mumble.users.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "known bug: ChannelState is never stored, so no channel ever gets an ID"]
+async fn channel_state_records_a_mapped_channel() {
+    let mut fx = offline().await;
+    feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(1, "general")).await.unwrap();
+
+    assert_eq!(fx.mumble.channel_ids[&1].name(), "general");
+    let (state, _) = &fx.mumble.channels[&"general".to_string()];
+    assert_eq!(state.as_ref().map(|c| c.channel_id()), Some(1));
+}
+
+#[tokio::test]
+async fn channel_state_for_an_unmapped_channel_is_ignored() {
+    let mut fx = offline().await;
+    feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(2, "elsewhere")).await.unwrap();
+
+    assert!(fx.mumble.channel_ids.is_empty());
+}
+
+#[tokio::test]
+async fn channel_remove_forgets_the_channel() {
+    let mut fx = offline().await;
+    let state = Arc::new(channel_state(1, "general"));
+    fx.mumble.channel_ids.insert(1, state.clone());
+    fx.mumble
+        .channels
+        .get_mut(&"general".to_string())
+        .unwrap()
+        .0 = Some(state);
+
+    let mut remove = mumble::ChannelRemove::new();
+    remove.set_channel_id(1);
+    feed(&mut fx.mumble, CHANNEL_REMOVE, &remove).await.unwrap();
+
+    assert!(fx.mumble.channel_ids.is_empty());
+    assert!(fx.mumble.channels[&"general".to_string()].0.is_none());
+}
+
+#[tokio::test]
+async fn incoming_text_is_published_with_entities_decoded() {
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let mut bus = fx.bus.subscribe();
+
+    let text = text_message(8, 1, "a &lt;b&gt; &amp; c");
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text).await.unwrap();
+
+    let Message::Text {
+        sender,
+        pipo_id,
+        transport,
+        username,
+        message,
+        is_edit,
+        ..
+    } = bus.try_recv().unwrap()
+    else {
+        panic!("expected a Text message");
+    };
+    assert_eq!(sender, TRANSPORT_ID);
+    assert_eq!(pipo_id, 1);
+    assert_eq!(transport, "Mumble");
+    assert_eq!(username, "alice");
+    assert_eq!(message.as_deref(), Some("a <b> & c"));
+    assert!(!is_edit);
+    assert_eq!(*fx.pipo_id.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn incoming_text_for_an_unknown_channel_is_ignored() {
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let mut bus = fx.bus.subscribe();
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 99, "hi")).await.unwrap();
+
+    assert!(bus.try_recv().is_err());
+    assert_eq!(*fx.pipo_id.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn incoming_text_from_an_unknown_user_is_dropped_without_failing() {
+    let mut fx = offline().await;
+    know_general_and_alice(&mut fx.mumble);
+    let mut bus = fx.bus.subscribe();
+
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(42, 1, "hi")).await.unwrap();
+
+    assert!(bus.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn message_ids_are_persisted_and_wrap_after_40000() {
+    let fx = offline().await;
+    *fx.pipo_id.lock().unwrap() = 40000;
+
+    assert_eq!(fx.mumble.insert_into_messages_table().await.unwrap(), 40000);
+    assert_eq!(fx.mumble.insert_into_messages_table().await.unwrap(), 0);
+
+    let ids: Vec<i64> = fx
+        .db
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| {
+            let mut statement = conn.prepare("SELECT id FROM messages ORDER BY id").unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids, [0, 40000]);
+}
+
+#[tokio::test]
+async fn reject_is_an_error() {
+    let mut fx = offline().await;
+
+    let error = feed(&mut fx.mumble, REJECT, &mumble::Reject::new())
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("rejected"), "{}", error);
+}
+
+#[tokio::test]
+async fn malformed_payload_is_an_error() {
+    let mut fx = offline().await;
+    // A TextMessage whose only field claims more bytes than follow.
+    let packet = [0, TEXT_MESSAGE as u8, 0, 0, 0, 2, 0x2a, 0x7f];
+
+    assert!(fx.mumble.handle_protobuf_message(&packet).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "known bug: unlisted message types hit unimplemented!() and panic"]
+async fn unknown_message_types_are_ignored() {
+    let mut fx = offline().await;
+    // 26 is PluginDataTransmission.
+    let packet = [0, 26, 0, 0, 0, 0];
+
+    fx.mumble.handle_protobuf_message(&packet).await.unwrap();
+}
