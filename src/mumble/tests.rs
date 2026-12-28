@@ -14,7 +14,11 @@ async fn offline() -> Fixture {
     fixture("127.0.0.1:1".to_string(), None, None).await
 }
 
-async fn feed<M: ProtobufMessage>(mumble: &mut Mumble, typ: u16, message: &M) -> anyhow::Result<()> {
+async fn feed<M: ProtobufMessage>(
+    mumble: &mut Mumble,
+    typ: u16,
+    message: &M,
+) -> anyhow::Result<()> {
     let packet = build_packet(typ, message).unwrap();
     mumble.handle_protobuf_message(&packet).await
 }
@@ -75,8 +79,14 @@ async fn channels_mapped_to_unknown_buses_are_dropped() {
     let db = crate::test_support::TestDb::new().await;
     let (bus, _) = broadcast::channel(1);
     let mapping = HashMap::from([
-        (Arc::new("general".to_string()), Arc::new("main".to_string())),
-        (Arc::new("lost".to_string()), Arc::new("nowhere".to_string())),
+        (
+            Arc::new("general".to_string()),
+            Arc::new("main".to_string()),
+        ),
+        (
+            Arc::new("lost".to_string()),
+            Arc::new("nowhere".to_string()),
+        ),
     ]);
     let mumble = Mumble::new(
         0,
@@ -104,9 +114,13 @@ async fn channels_mapped_to_unknown_buses_are_dropped() {
 async fn own_session_is_learned_from_the_matching_nickname() {
     let mut fx = offline().await;
 
-    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice"))
+        .await
+        .unwrap();
     assert_eq!(fx.mumble.actor_id, None);
-    feed(&mut fx.mumble, USER_STATE, &user_state(7, "pipo")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(7, "pipo"))
+        .await
+        .unwrap();
     assert_eq!(fx.mumble.actor_id, Some(7));
     assert_eq!(fx.mumble.users.len(), 2);
 }
@@ -114,7 +128,9 @@ async fn own_session_is_learned_from_the_matching_nickname() {
 #[tokio::test]
 async fn partial_user_state_updates_keep_the_known_name() {
     let mut fx = offline().await;
-    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice"))
+        .await
+        .unwrap();
 
     let mut update = mumble::UserState::new();
     update.set_session(8);
@@ -129,8 +145,12 @@ async fn partial_user_state_updates_keep_the_known_name() {
 #[ignore = "known bug: the stored UserState is merged over the update, so old values win"]
 async fn user_state_updates_replace_old_values() {
     let mut fx = offline().await;
-    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
-    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alicia")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice"))
+        .await
+        .unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alicia"))
+        .await
+        .unwrap();
 
     assert_eq!(fx.mumble.users[&8].name(), "alicia");
 }
@@ -138,7 +158,9 @@ async fn user_state_updates_replace_old_values() {
 #[tokio::test]
 async fn user_remove_forgets_the_user() {
     let mut fx = offline().await;
-    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice")).await.unwrap();
+    feed(&mut fx.mumble, USER_STATE, &user_state(8, "alice"))
+        .await
+        .unwrap();
 
     let mut remove = mumble::UserRemove::new();
     remove.set_session(8);
@@ -151,7 +173,9 @@ async fn user_remove_forgets_the_user() {
 #[ignore = "known bug: ChannelState is never stored, so no channel ever gets an ID"]
 async fn channel_state_records_a_mapped_channel() {
     let mut fx = offline().await;
-    feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(1, "general")).await.unwrap();
+    feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(1, "general"))
+        .await
+        .unwrap();
 
     assert_eq!(fx.mumble.channel_ids[&1].name(), "general");
     let (state, _) = &fx.mumble.channels[&"general".to_string()];
@@ -161,7 +185,13 @@ async fn channel_state_records_a_mapped_channel() {
 #[tokio::test]
 async fn channel_state_for_an_unmapped_channel_is_ignored() {
     let mut fx = offline().await;
-    feed(&mut fx.mumble, CHANNEL_STATE, &channel_state(2, "elsewhere")).await.unwrap();
+    feed(
+        &mut fx.mumble,
+        CHANNEL_STATE,
+        &channel_state(2, "elsewhere"),
+    )
+    .await
+    .unwrap();
 
     assert!(fx.mumble.channel_ids.is_empty());
 }
@@ -221,7 +251,9 @@ async fn incoming_text_for_an_unknown_channel_is_ignored() {
     know_general_and_alice(&mut fx.mumble);
     let mut bus = fx.bus.subscribe();
 
-    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 99, "hi")).await.unwrap();
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(8, 99, "hi"))
+        .await
+        .unwrap();
 
     assert!(bus.try_recv().is_err());
     assert_eq!(*fx.pipo_id.lock().unwrap(), 1);
@@ -233,7 +265,9 @@ async fn incoming_text_from_an_unknown_user_is_dropped_without_failing() {
     know_general_and_alice(&mut fx.mumble);
     let mut bus = fx.bus.subscribe();
 
-    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(42, 1, "hi")).await.unwrap();
+    feed(&mut fx.mumble, TEXT_MESSAGE, &text_message(42, 1, "hi"))
+        .await
+        .unwrap();
 
     assert!(bus.try_recv().is_err());
 }

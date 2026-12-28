@@ -110,7 +110,10 @@ pub(super) async fn fixture(
         Arc::new(server_cert),
         None,
         &HashMap::from([("main".to_string(), bus.clone())]),
-        &HashMap::from([(Arc::new("general".to_string()), Arc::new("main".to_string()))]),
+        &HashMap::from([(
+            Arc::new("general".to_string()),
+            Arc::new("main".to_string()),
+        )]),
         &HashMap::new(),
         pipo_id.clone(),
         db.pool.clone(),
@@ -290,10 +293,7 @@ impl Session {
 
     /// Consume the client's opening Version and Authenticate frames.
     pub async fn read_login(&mut self) -> (mumble::Version, mumble::Authenticate) {
-        (
-            self.expect(VERSION).await,
-            self.expect(AUTHENTICATE).await,
-        )
+        (self.expect(VERSION).await, self.expect(AUTHENTICATE).await)
     }
 
     /// Log the client in to a server with channel `general` (id 1) and users

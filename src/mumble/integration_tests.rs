@@ -164,7 +164,10 @@ async fn actions_from_the_bus_are_formatted() {
         irc_flag: false,
     };
 
-    fx.mumble.handle_pipo_message("general", action).await.unwrap();
+    fx.mumble
+        .handle_pipo_message("general", action)
+        .await
+        .unwrap();
 
     let sent: mumble::TextMessage = session.expect(TEXT_MESSAGE).await;
     assert_eq!(
@@ -194,7 +197,10 @@ async fn own_and_unsupported_bus_messages_send_nothing() {
         },
     ];
     for message in ignored {
-        fx.mumble.handle_pipo_message("general", message).await.unwrap();
+        fx.mumble
+            .handle_pipo_message("general", message)
+            .await
+            .unwrap();
     }
     fx.mumble
         .handle_pipo_message("general", bus_text(0, "bob", "sentinel", false))
@@ -237,9 +243,14 @@ async fn relays_mumble_text_to_the_bus() {
     let state = session.sync().await;
     assert_eq!(state.listening_channel_add, [1]);
 
-    session.send(TEXT_MESSAGE, &text_message(8, 1, "hello")).await;
+    session
+        .send(TEXT_MESSAGE, &text_message(8, 1, "hello"))
+        .await;
 
-    let Message::Text { username, message, .. } = next_bus_message(&mut bus).await else {
+    let Message::Text {
+        username, message, ..
+    } = next_bus_message(&mut bus).await
+    else {
         panic!("expected a Text message");
     };
     assert_eq!(username, "alice");
@@ -281,7 +292,10 @@ async fn split_frame_is_reassembled(at: usize) {
     session.send_raw(&frame[..at]).await;
     time::sleep(Duration::from_millis(200)).await;
     if running.0.is_finished() {
-        panic!("transport died on a partial frame: {}", running.error().await);
+        panic!(
+            "transport died on a partial frame: {}",
+            running.error().await
+        );
     }
     session.send_raw(&frame[at..]).await;
 
