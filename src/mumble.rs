@@ -49,6 +49,11 @@ const READ_CHUNK: usize = 16 * 1024;
 // How long one packet may take to send. Matches how long Murmur waits for a
 // ping by default, after which it has dropped us anyway.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+// Reaching the server and finishing the TLS handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// Silence this long means the server is gone: it answers each of our pings,
+// which go out every 10 seconds.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MUMBLE_VERSION: u32 = 1 << 16 | 4 << 8 | 0;
 
 enum Payload {
@@ -168,15 +173,25 @@ impl Mumble {
             .context("Failed to connect to Mumble server")?;
 
         let mut timer = time::interval(Duration::from_secs(10));
+        let mut last_read = time::Instant::now();
         loop {
             // Bytes of an incomplete frame stay in `read_buf` until the rest
             // arrives. `read_buf()` is cancel safe, so losing the race to
             // another branch drops nothing.
             read_buf.reserve(READ_CHUNK);
             tokio::select! {
-                ret = self.stream.as_mut().unwrap().read_buf(&mut read_buf) => {
+                // `timeout_at()` tries the read before looking at the clock, so
+                // data that arrived while another branch ran still counts.
+                ret = time::timeout_at(
+                    last_read + READ_TIMEOUT,
+                    self.stream.as_mut().unwrap().read_buf(&mut read_buf),
+                ) => {
+                    let ret = ret.map_err(|_| {
+                        anyhow!("Nothing received from Mumble server for {:?}", READ_TIMEOUT)
+                    })?;
                     match ret {
                         Ok(ret) => {
+                            last_read = time::Instant::now();
                             if ret == 0 {
                                 return Err(anyhow!("Mumble server closed the connection"));
                             }
@@ -244,10 +259,16 @@ impl Mumble {
         // An IPv6 zone ID only matters for dialing; TLS names cannot carry one.
         let tls_name = hostname.split('%').next().unwrap_or(hostname);
         let dns_name = ServerName::try_from(tls_name.to_string())?;
-        let socket = TcpStream::connect((hostname, port))
-            .await
-            .context("Failed to connect to the TCP socket")?;
-        let mut stream = config.connect(dns_name, socket).await?;
+        let mut stream = time::timeout(CONNECT_TIMEOUT, async {
+            let socket = TcpStream::connect((hostname, port))
+                .await
+                .context("Failed to connect to the TCP socket")?;
+            let stream = config.connect(dns_name, socket).await?;
+
+            anyhow::Ok(stream)
+        })
+        .await
+        .map_err(|_| anyhow!("Timed out connecting after {:?}", CONNECT_TIMEOUT))??;
         let mut message = mumble::Version::new();
         message.set_version(MUMBLE_VERSION);
         message.set_release(String::from("PIPO"));
