@@ -322,3 +322,20 @@ async fn unknown_message_types_are_ignored() {
 
     fx.mumble.handle_protobuf_message(&packet).await.unwrap();
 }
+
+#[test]
+fn split_frame_takes_whole_frames_and_refuses_oversized_ones() {
+    let ping = build_packet(PING, &mumble::Ping::new()).unwrap();
+    let mut buf = BytesMut::from(&[&ping[..], &ping[..], &ping[..3]].concat()[..]);
+
+    assert_eq!(&split_frame(&mut buf).unwrap().unwrap()[..], &ping[..]);
+    assert_eq!(&split_frame(&mut buf).unwrap().unwrap()[..], &ping[..]);
+    assert!(split_frame(&mut buf).unwrap().is_none());
+    assert_eq!(&buf[..], &ping[..3]);
+
+    // Refused from the header alone, before any of the payload is buffered.
+    for length in [MAX_PAYLOAD as u32 + 1, u32::MAX] {
+        let header = [&PING.to_be_bytes()[..], &length.to_be_bytes()[..]].concat();
+        assert!(split_frame(&mut BytesMut::from(&header[..])).is_err());
+    }
+}

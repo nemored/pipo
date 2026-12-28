@@ -39,7 +39,11 @@ use cert_verifier::MumbleCertVerifier;
 
 const TRANSPORT_NAME: &'static str = "Mumble";
 
-const MAX_PAYLOAD: usize = 8 * 1024 * 1024 + 6;
+// Type (u16) and payload length (u32), both big-endian.
+const HEADER_LEN: usize = 6;
+// The protocol caps a message's payload at 8 MiB - 1.
+const MAX_PAYLOAD: usize = 8 * 1024 * 1024 - 1;
+const READ_CHUNK: usize = 16 * 1024;
 const MUMBLE_VERSION: u32 = 1 << 16 | 4 << 8 | 0;
 
 enum Payload {
@@ -147,8 +151,6 @@ impl Mumble {
 
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let mut read_buf = BytesMut::new();
-        read_buf.resize(MAX_PAYLOAD, 0);
-        let mut message = BytesMut::new();
         let mut input_buses = StreamMap::new();
         for (channel_name, (_, channel)) in self.channels.iter() {
             input_buses.insert(
@@ -162,34 +164,23 @@ impl Mumble {
 
         let mut timer = time::interval(Duration::from_secs(10));
         loop {
+            // Bytes of an incomplete frame stay in `read_buf` until the rest
+            // arrives. `read_buf()` is cancel safe, so losing the race to
+            // another branch drops nothing.
+            read_buf.reserve(READ_CHUNK);
             tokio::select! {
-                ret = self.stream.as_mut().unwrap().read(&mut read_buf) => {
+                ret = self.stream.as_mut().unwrap().read_buf(&mut read_buf) => {
                     match ret {
                         Ok(ret) => {
                             if ret == 0 {
                                 return Err(anyhow!("Mumble server closed the connection"));
                             }
-                            read_buf.truncate(ret);
-                            while read_buf.len() > 0 {
-                                if message.len() > 0 {
-                                    message.unsplit(read_buf);
-                                    read_buf = message;
-                                }
-                                let len = read_be_u32(&read_buf[2..6]) as usize + 6;
-                                if len > read_buf.len() {
-                                    read_buf.resize(len - read_buf.len(), 0);
-                                    message = read_buf.split_to(len);
-
-                                    break;
-                                }
-                                message = read_buf.split_to(len);
+                            while let Some(message) = split_frame(&mut read_buf)? {
                                 self.handle_protobuf_message(&message).await.with_context(|| {
                                     format!("Failed to handle Mumble message type {}",
                                             read_be_u16(&message[..2]))
                                 })?;
-                                message.truncate(0);
                             }
-                            read_buf.resize(MAX_PAYLOAD, 0);
                         },
                         Err(e) => {
                             return Err(anyhow::Error::new(e)
@@ -766,6 +757,28 @@ impl Mumble {
 
         Ok(ret)
     }
+}
+
+/// Takes the first whole frame, header included, off the front of `buf`.
+/// Returns `None` until all of it has arrived.
+fn split_frame(buf: &mut BytesMut) -> anyhow::Result<Option<BytesMut>> {
+    if buf.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let length = read_be_u32(&buf[2..HEADER_LEN]) as usize;
+    if length > MAX_PAYLOAD {
+        return Err(anyhow!(
+            "Mumble message type {} is too long: {} bytes (limit {})",
+            read_be_u16(&buf[..2]),
+            length,
+            MAX_PAYLOAD
+        ));
+    }
+    if buf.len() < HEADER_LEN + length {
+        return Ok(None);
+    }
+
+    Ok(Some(buf.split_to(HEADER_LEN + length)))
 }
 
 fn read_be_u16(input: &[u8]) -> u16 {
