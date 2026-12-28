@@ -46,6 +46,9 @@ const HEADER_LEN: usize = 6;
 // The protocol caps a message's payload at 8 MiB - 1.
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024 - 1;
 const READ_CHUNK: usize = 16 * 1024;
+// How long one packet may take to send. Matches how long Murmur waits for a
+// ping by default, after which it has dropped us anyway.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MUMBLE_VERSION: u32 = 1 << 16 | 4 << 8 | 0;
 
 enum Payload {
@@ -199,6 +202,8 @@ impl Mumble {
                     };
                     match self.handle_pipo_message(&channel, message).await {
                         Ok(_) => (),
+                        // The connection is no longer usable.
+                        Err(e) if e.is::<WriteFailed>() => return Err(e),
                         Err(e) => {
                             eprintln!("Error handling PIPO Message: {}", e);
                         }
@@ -298,7 +303,7 @@ impl Mumble {
                 let message =
                     mumble::ServerSync::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
                 print_protobuf_message(&message);
-                self.handle_server_sync_message(message).await;
+                self.handle_server_sync_message(message).await?;
             }
             6 => {
                 let message =
@@ -417,10 +422,13 @@ impl Mumble {
         Ok(())
     }
 
-    async fn handle_server_sync_message(&mut self, message: mumble::ServerSync) {
+    async fn handle_server_sync_message(
+        &mut self,
+        message: mumble::ServerSync,
+    ) -> anyhow::Result<()> {
         let actor_id = match self.actor_id {
             Some(id) => id,
-            None => return,
+            None => return Ok(()),
         };
         let mut user = mumble::UserState::new();
         user.set_actor(actor_id);
@@ -433,13 +441,15 @@ impl Mumble {
             Err(e) => {
                 eprintln!("failed to build packet: {}", e);
 
-                return;
+                return Ok(());
             }
         };
 
-        if let Err(e) = write_packet(self.stream.as_mut().unwrap(), &packet).await {
-            eprintln!("failed to send PIPO's UserState to server: {}", e);
-        }
+        write_packet(self.stream.as_mut().unwrap(), &packet)
+            .await
+            .context("Failed to send PIPO's UserState to server")?;
+
+        Ok(())
     }
 
     async fn handle_channel_state_message(&mut self, mut message: mumble::ChannelState) {
@@ -824,11 +834,36 @@ fn split_server_address(server: &str) -> anyhow::Result<(&str, u16)> {
     Ok((host, port))
 }
 
+/// A write to the server failed or stalled, possibly part way through a packet,
+/// so the connection cannot be used again.
+#[derive(Debug)]
+struct WriteFailed(std::io::Error);
+
+impl std::fmt::Display for WriteFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for WriteFailed {}
+
 // Writes the whole packet and flushes it, since the TLS stream buffers. Not
 // cancel safe.
-async fn write_packet<W: AsyncWrite + Unpin>(writer: &mut W, packet: &[u8]) -> std::io::Result<()> {
-    writer.write_all(packet).await?;
-    writer.flush().await
+async fn write_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    packet: &[u8],
+) -> Result<(), WriteFailed> {
+    let write = async {
+        writer.write_all(packet).await?;
+        writer.flush().await
+    };
+    match time::timeout(WRITE_TIMEOUT, write).await {
+        Ok(result) => result.map_err(WriteFailed),
+        Err(_) => Err(WriteFailed(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("Timed out writing to the server after {:?}", WRITE_TIMEOUT),
+        ))),
+    }
 }
 
 fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec<u8>> {
