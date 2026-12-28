@@ -457,24 +457,38 @@ impl Mumble {
     }
 
     async fn handle_channel_state_message(&mut self, mut message: mumble::ChannelState) {
-        let name = message.name().to_string();
         let channel_id = message.channel_id();
 
-        if let Some(mut channel) = self.channels.get_mut(&name) {
-            if let Some(channel) = self.channel_ids.get(&channel_id) {
-                (|| message.merge_from_bytes(&channel.write_to_bytes()?))().unwrap();
-            }
+        // Updates may be partial, so apply the new fields on top of the
+        // stored state.
+        if let Some(previous) = self.channel_ids.remove(&channel_id) {
+            let mut merged = (*previous).clone();
+            (|| merged.merge_from_bytes(&message.write_to_bytes()?))().unwrap();
+            message = merged;
 
+            // The channel may have been renamed.
+            self.unmap_channel(&previous);
+        }
+
+        if let Some(channel) = self.channels.get_mut(&message.name().to_string()) {
             let rc = Arc::new(message);
 
-            self.channel_ids.remove(&channel_id);
-            channel.0 = None;
+            channel.0 = Some(rc.clone());
+            self.channel_ids.insert(channel_id, rc);
         }
     }
 
     async fn handle_channel_remove_message(&mut self, message: mumble::ChannelRemove) {
         if let Some(channel) = self.channel_ids.remove(&message.channel_id()) {
-            if let Some(mut channel) = self.channels.get_mut(&channel.name().to_string()) {
+            self.unmap_channel(&channel);
+        }
+    }
+
+    // Channel names are only unique among siblings, so leave the mapping alone
+    // if it now refers to a different channel ID.
+    fn unmap_channel(&mut self, state: &mumble::ChannelState) {
+        if let Some(channel) = self.channels.get_mut(&state.name().to_string()) {
+            if channel.0.as_ref().map(|c| c.channel_id()) == Some(state.channel_id()) {
                 channel.0 = None;
             }
         }
