@@ -114,6 +114,7 @@ pub(super) async fn fixture(
         Arc::new("pipo".to_string()),
         Arc::new(None),
         Arc::new(server_cert),
+        false,
         None,
         &HashMap::from([("main".to_string(), bus.clone())]),
         &HashMap::from([(

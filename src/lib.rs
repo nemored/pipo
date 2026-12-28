@@ -348,6 +348,8 @@ enum ConfigTransport {
         nickname: Arc<String>,
         client_cert: Arc<Option<String>>,
         server_cert: Arc<Option<String>>,
+        #[serde(default)]
+        allow_self_signed_cert: bool,
         comment: Option<String>,
         channel_mapping: HashMap<Arc<String>, Arc<String>>,
         voice_channel_mapping: HashMap<Arc<String>, Arc<String>>,
@@ -659,6 +661,7 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 nickname,
                 client_cert,
                 server_cert,
+                allow_self_signed_cert,
                 comment,
                 channel_mapping,
                 voice_channel_mapping,
@@ -671,6 +674,7 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 let nickname = nickname.clone();
                 let client_cert = client_cert.clone();
                 let server_cert = server_cert.clone();
+                let allow_self_signed_cert = *allow_self_signed_cert;
                 let comment = comment.clone();
                 let channel_mapping = channel_mapping.clone();
                 let voice_channel_mapping = voice_channel_mapping.clone();
@@ -694,6 +698,7 @@ pub async fn inner_main() -> anyhow::Result<()> {
                             nickname,
                             client_cert,
                             server_cert,
+                            allow_self_signed_cert,
                             comment.as_deref(),
                             &bus_map,
                             &channel_mapping,
@@ -755,4 +760,38 @@ pub async fn inner_main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    /// `allow_self_signed_cert` of a Mumble entry that also has `extra`.
+    fn allow_self_signed_cert(extra: &str) -> bool {
+        let json = format!(
+            r#"{{"transport": "Mumble", "server": "localhost", "password": null,
+                "nickname": "pipo", "client_cert": null, "server_cert": null,
+                "channel_mapping": {{}}, "voice_channel_mapping": {{}}{}}}"#,
+            extra
+        );
+        match serde_json::from_str(&json).unwrap() {
+            ConfigTransport::Mumble {
+                allow_self_signed_cert,
+                ..
+            } => allow_self_signed_cert,
+            other => panic!("parsed as {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mumble_refuses_self_signed_certificates_by_default() {
+        assert!(!allow_self_signed_cert(""));
+    }
+
+    #[test]
+    fn mumble_self_signed_certificates_can_be_allowed() {
+        assert!(allow_self_signed_cert(
+            r#", "allow_self_signed_cert": true"#
+        ));
+    }
 }
