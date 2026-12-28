@@ -146,7 +146,6 @@ impl Mumble {
     }
 
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        let mut delay = 0;
         let mut read_buf = BytesMut::new();
         read_buf.resize(MAX_PAYLOAD, 0);
         let mut message = BytesMut::new();
@@ -157,84 +156,63 @@ impl Mumble {
                 BroadcastStream::new(channel.subscribe()),
             );
         }
-        #[allow(unreachable_code)]
+        self.connect()
+            .await
+            .context("Failed to connect to Mumble server")?;
+
+        let mut timer = time::interval(Duration::from_secs(10));
         loop {
-            time::sleep(Duration::from_secs(delay * 30)).await;
-            delay += 1;
-            if let Err(_) = self.connect().await {
-                eprintln!("Failed to connect to Mumble server. Retrying...");
-
-                continue;
-            }
-
-            let mut timer = time::interval(Duration::from_secs(10));
-            loop {
-                tokio::select! {
-                    ret = self.stream.as_mut().unwrap().read(&mut read_buf) => {
-                        match ret {
-                            Ok(ret) => {
-                                if ret == 0 {
-                                    eprintln!("Socket closed.");
-                                    eprintln!("Reconnecting...");
+            tokio::select! {
+                ret = self.stream.as_mut().unwrap().read(&mut read_buf) => {
+                    match ret {
+                        Ok(ret) => {
+                            if ret == 0 {
+                                return Err(anyhow!("Mumble server closed the connection"));
+                            }
+                            read_buf.truncate(ret);
+                            while read_buf.len() > 0 {
+                                if message.len() > 0 {
+                                    message.unsplit(read_buf);
+                                    read_buf = message;
+                                }
+                                let len = read_be_u32(&read_buf[2..6]) as usize + 6;
+                                if len > read_buf.len() {
+                                    read_buf.resize(len - read_buf.len(), 0);
+                                    message = read_buf.split_to(len);
 
                                     break;
                                 }
-                                read_buf.truncate(ret);
-                                while read_buf.len() > 0 {
-                                    if message.len() > 0 {
-                                        message.unsplit(read_buf);
-                                        read_buf = message;
-                                    }
-                                    let len = read_be_u32(&read_buf[2..6]) as usize + 6;
-                                    if len > read_buf.len() {
-                                        read_buf.resize(len - read_buf.len(), 0);
-                                        message = read_buf.split_to(len);
-
-                                        break;
-                                    }
-                                    message = read_buf.split_to(len);
-                                    match self.handle_protobuf_message(&message).await {
-                                        Ok(_) => (),
-                                        Err(e) => {
-                                            eprintln!("Error: {}", e);
-                                            eprintln!("Message type: {}",
-                                                      read_be_u16(&message[..2]));
-                                            eprintln!("Reconnecting...");
-
-                                            break;
-                                        }
-                                    }
-                                    message.truncate(0);
-                                }
-                                read_buf.resize(MAX_PAYLOAD, 0);
-                            },
-                            Err(e) => {
-                                eprintln!("Error reading from socket: {}", e);
-                                eprintln!("Reconnecting...");
-
-                                break;
+                                message = read_buf.split_to(len);
+                                self.handle_protobuf_message(&message).await.with_context(|| {
+                                    format!("Failed to handle Mumble message type {}",
+                                            read_be_u16(&message[..2]))
+                                })?;
+                                message.truncate(0);
                             }
+                            read_buf.resize(MAX_PAYLOAD, 0);
+                        },
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e)
+                                .context("Error reading from Mumble socket"));
                         }
                     }
-                    _ = timer.tick() => {
-                        self.send_ping().await?;
-                    }
-                    Some((channel, message)) = tokio_stream::StreamExt::next(&mut input_buses) => {
-                        let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel, message) else {
-                            continue;
-                        };
-                        match self.handle_pipo_message(&channel, message).await {
-                            Ok(_) => (),
-                            Err(e) => {
-                                eprintln!("Error handling PIPO Message: {}", e);
-                            }
+                }
+                _ = timer.tick() => {
+                    self.send_ping().await?;
+                }
+                Some((channel, message)) = tokio_stream::StreamExt::next(&mut input_buses) => {
+                    let Some(message) = crate::trace_recv(TRANSPORT_NAME, self.transport_id, &channel, message) else {
+                        continue;
+                    };
+                    match self.handle_pipo_message(&channel, message).await {
+                        Ok(_) => (),
+                        Err(e) => {
+                            eprintln!("Error handling PIPO Message: {}", e);
                         }
                     }
                 }
             }
         }
-
-        Ok(())
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
@@ -792,4 +770,42 @@ fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec
     message.write_to_vec(&mut packet)?;
 
     Ok(packet)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::test_support::TestDb;
+
+    /// Reconnecting is the supervisor's job, so a failed connection must end
+    /// `run()` rather than being retried inside it.
+    #[tokio::test]
+    async fn run_fails_when_the_connection_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { drop(listener.accept().await) });
+        let db = TestDb::new().await;
+        let mut mumble = Mumble::new(
+            0,
+            Arc::new(addr),
+            Arc::new(None),
+            Arc::new("pipo".to_string()),
+            Arc::new(None),
+            Arc::new(None),
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            Arc::new(Mutex::new(1)),
+            db.pool.clone(),
+        )
+        .await
+        .unwrap();
+
+        let result = time::timeout(Duration::from_secs(20), mumble.run())
+            .await
+            .expect("run() should return");
+        assert!(format!("{:#}", result.unwrap_err()).contains("Failed to connect"));
+        server.await.unwrap();
+    }
 }

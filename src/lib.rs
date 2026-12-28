@@ -24,7 +24,9 @@ mod trace;
 mod test_support;
 
 use crate::discord::Discord;
-use crate::irc::{IRC, ThreadContextRepeat, ThreadFallbackStyle, ThreadPresentationMode};
+use crate::irc::{
+    ThreadContextRepeat, ThreadFallbackStyle, ThreadPresentationMode, ThreadState, IRC,
+};
 use crate::mumble::Mumble;
 use crate::rachni::Rachni;
 use crate::slack::Slack;
@@ -529,37 +531,51 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 thread_excerpt_len,
                 show_thread_root_marker,
             } => {
-                // tokio::spawn maybe?
-                let mut instance = IRC::new(
-                    &bus_map,
-                    pipo_id.clone(),
-                    db_pool.clone(),
-                    nickname.to_string(),
-                    server.to_string(),
-                    *use_tls,
-                    &img_root,
-                    &channel_mapping,
-                    *thread_presentation_mode,
-                    *thread_fallback_style,
-                    *thread_context_repeat,
-                    *thread_excerpt_len,
-                    *show_thread_root_marker,
-                    transport_id,
-                )
-                .await?;
-                // you should push enough state to connect the spawned
-                // transport to all its buses... you don't need to push
-                // the task itself, tokio will track that
-
-                // let spawn take care of it... as in, the loop will continue
-                // while spawn does its thing why don't the comments continue
-                // automatically on the new line???
-                let handle = tokio::spawn(async move {
-                    match instance.connect().await {
-                        Ok(_) => eprintln!("IRC::connect() exited Ok"),
-                        Err(e) => {
-                            eprintln!("IRC::connect() exited with Error: {:#}", e);
-                        }
+                let bus_map = bus_map.clone();
+                let pipo_id = pipo_id.clone();
+                let db_pool = db_pool.clone();
+                let nickname = nickname.clone();
+                let server = server.clone();
+                let use_tls = *use_tls;
+                let img_root = img_root.clone();
+                let channel_mapping = channel_mapping.clone();
+                let thread_presentation_mode = *thread_presentation_mode;
+                let thread_fallback_style = *thread_fallback_style;
+                let thread_context_repeat = *thread_context_repeat;
+                let thread_excerpt_len = *thread_excerpt_len;
+                let show_thread_root_marker = *show_thread_root_marker;
+                // Reply tokens users have already been shown must keep working
+                // across reconnects, so this outlives any one instance.
+                let thread_state = ThreadState::default();
+                let handle = spawn_supervised("IRC", BackoffPolicy::default(), move || {
+                    let bus_map = bus_map.clone();
+                    let pipo_id = pipo_id.clone();
+                    let db_pool = db_pool.clone();
+                    let nickname = nickname.clone();
+                    let server = server.clone();
+                    let img_root = img_root.clone();
+                    let channel_mapping = channel_mapping.clone();
+                    let thread_state = thread_state.clone();
+                    async move {
+                        let mut instance = IRC::new(
+                            &bus_map,
+                            pipo_id,
+                            db_pool,
+                            nickname.to_string(),
+                            server.to_string(),
+                            use_tls,
+                            &img_root,
+                            &channel_mapping,
+                            thread_presentation_mode,
+                            thread_fallback_style,
+                            thread_context_repeat,
+                            thread_excerpt_len,
+                            show_thread_root_marker,
+                            transport_id,
+                        )
+                        .await?
+                        .with_thread_state(thread_state);
+                        instance.connect().await
                     }
                 });
                 all_transport_tasks.push(handle);
@@ -569,26 +585,30 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 guild_id,
                 channel_mapping,
             } => {
-                let mut instance = Discord::new(
-                    transport_id,
-                    &bus_map,
-                    pipo_id.clone(),
-                    db_pool.clone(),
-                    token.to_string(),
-                    *guild_id,
-                    &channel_mapping,
-                )
-                .await?;
-                let handle = tokio::spawn(async move {
-                    match instance.connect().await {
-                        Ok(_) => eprintln!("Discord::connect() exited Ok"),
-                        Err(e) => {
-                            eprintln!(
-                                "Discord::connect() exited with \
-                       Error: {:#}",
-                                e
-                            );
-                        }
+                let bus_map = bus_map.clone();
+                let pipo_id = pipo_id.clone();
+                let db_pool = db_pool.clone();
+                let token = token.clone();
+                let guild_id = *guild_id;
+                let channel_mapping = channel_mapping.clone();
+                let handle = spawn_supervised("Discord", BackoffPolicy::default(), move || {
+                    let bus_map = bus_map.clone();
+                    let pipo_id = pipo_id.clone();
+                    let db_pool = db_pool.clone();
+                    let token = token.clone();
+                    let channel_mapping = channel_mapping.clone();
+                    async move {
+                        let mut instance = Discord::new(
+                            transport_id,
+                            &bus_map,
+                            pipo_id,
+                            db_pool,
+                            token.to_string(),
+                            guild_id,
+                            &channel_mapping,
+                        )
+                        .await?;
+                        instance.connect().await
                     }
                 });
                 all_transport_tasks.push(handle);
@@ -643,31 +663,46 @@ pub async fn inner_main() -> anyhow::Result<()> {
                 channel_mapping,
                 voice_channel_mapping,
             } => {
-                let mut instance = Mumble::new(
-                    transport_id,
-                    server.clone(),
-                    password.clone(),
-                    nickname.clone(),
-                    client_cert.clone(),
-                    server_cert.clone(),
-                    comment.as_deref(),
-                    &bus_map,
-                    &channel_mapping,
-                    &voice_channel_mapping,
-                    pipo_id.clone(),
-                    db_pool.clone(),
-                )
-                .await?;
-                let handle = tokio::spawn(async move {
-                    match instance.run().await {
-                        Ok(_) => eprintln!("Mumble::run() exited Ok"),
-                        Err(e) => {
-                            eprintln!(
-                                "Mumble::run() exited with Error: \
-                                       {:#}",
-                                e
-                            )
-                        }
+                let bus_map = bus_map.clone();
+                let pipo_id = pipo_id.clone();
+                let db_pool = db_pool.clone();
+                let server = server.clone();
+                let password = password.clone();
+                let nickname = nickname.clone();
+                let client_cert = client_cert.clone();
+                let server_cert = server_cert.clone();
+                let comment = comment.clone();
+                let channel_mapping = channel_mapping.clone();
+                let voice_channel_mapping = voice_channel_mapping.clone();
+                let handle = spawn_supervised("Mumble", BackoffPolicy::default(), move || {
+                    let bus_map = bus_map.clone();
+                    let pipo_id = pipo_id.clone();
+                    let db_pool = db_pool.clone();
+                    let server = server.clone();
+                    let password = password.clone();
+                    let nickname = nickname.clone();
+                    let client_cert = client_cert.clone();
+                    let server_cert = server_cert.clone();
+                    let comment = comment.clone();
+                    let channel_mapping = channel_mapping.clone();
+                    let voice_channel_mapping = voice_channel_mapping.clone();
+                    async move {
+                        let mut instance = Mumble::new(
+                            transport_id,
+                            server,
+                            password,
+                            nickname,
+                            client_cert,
+                            server_cert,
+                            comment.as_deref(),
+                            &bus_map,
+                            &channel_mapping,
+                            &voice_channel_mapping,
+                            pipo_id,
+                            db_pool,
+                        )
+                        .await?;
+                        instance.run().await
                     }
                 });
                 all_transport_tasks.push(handle);
