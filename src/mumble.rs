@@ -350,7 +350,8 @@ impl Mumble {
             12 => {
                 let message =
                     mumble::PermissionDenied::parse_from_bytes(&buffer[OFFSET..OFFSET + length])?;
-                print_protobuf_message(&message);
+                // Carries no message content, so it is safe to log whole.
+                eprintln!("Mumble server denied a request: {:?}", message);
             }
             13 => {
                 let message = mumble::ACL::parse_from_bytes(&buffer[OFFSET..length + OFFSET])?;
