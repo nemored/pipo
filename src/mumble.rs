@@ -14,7 +14,7 @@ use protobuf::Message as ProtobufMessage;
 use rusqlite::params;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::broadcast,
     time::{self, Duration},
@@ -259,14 +259,8 @@ impl Mumble {
         let mut authenticate = vec![0, 2];
         authenticate.extend_from_slice(&(message.compute_size() as u32).to_be_bytes());
         message.write_to_vec(&mut authenticate)?;
-        let mut bytes_sent = 0;
-        while bytes_sent < version.len() {
-            bytes_sent += stream.write(&version).await?;
-        }
-        bytes_sent = 0;
-        while bytes_sent < authenticate.len() {
-            bytes_sent += stream.write(&authenticate).await?;
-        }
+        write_packet(&mut stream, &version).await?;
+        write_packet(&mut stream, &authenticate).await?;
         self.stream = Some(stream);
 
         Ok(())
@@ -442,17 +436,9 @@ impl Mumble {
                 return;
             }
         };
-        let mut bytes_sent = 0;
 
-        while bytes_sent < packet.len() {
-            match self.stream.as_mut().unwrap().write(&packet).await {
-                Ok(b) => bytes_sent += b,
-                Err(e) => {
-                    eprintln!("failed to send PIPO's UserState to server: {}", e);
-
-                    return;
-                }
-            }
+        if let Err(e) = write_packet(self.stream.as_mut().unwrap(), &packet).await {
+            eprintln!("failed to send PIPO's UserState to server: {}", e);
         }
     }
 
@@ -568,11 +554,7 @@ impl Mumble {
     async fn send_ping(&mut self) -> anyhow::Result<()> {
         let message = mumble::Ping::new();
         let packet = build_packet(Payload::Ping as u16, &message)?;
-        let mut bytes_sent = 0;
-
-        while bytes_sent < packet.len() {
-            bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-        }
+        write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
         Ok(())
     }
@@ -689,11 +671,7 @@ impl Mumble {
             message.channel_id = Vec::from([channel_id.channel_id()]);
             message.set_message(message_text);
             let packet = build_packet(Payload::TextMessage as u16, &message)?;
-            let mut bytes_sent = 0;
-
-            while bytes_sent < packet.len() {
-                bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-            }
+            write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
             return Ok(());
         }
@@ -726,11 +704,7 @@ impl Mumble {
             message.channel_id = Vec::from([channel_id.channel_id()]);
             message.set_message(message_text);
             let packet = build_packet(Payload::TextMessage as u16, &message)?;
-            let mut bytes_sent = 0;
-
-            while bytes_sent < packet.len() {
-                bytes_sent += self.stream.as_mut().unwrap().write(&packet).await?;
-            }
+            write_packet(self.stream.as_mut().unwrap(), &packet).await?;
 
             return Ok(());
         }
@@ -848,6 +822,13 @@ fn split_server_address(server: &str) -> anyhow::Result<(&str, u16)> {
     };
 
     Ok((host, port))
+}
+
+// Writes the whole packet and flushes it, since the TLS stream buffers. Not
+// cancel safe.
+async fn write_packet<W: AsyncWrite + Unpin>(writer: &mut W, packet: &[u8]) -> std::io::Result<()> {
+    writer.write_all(packet).await?;
+    writer.flush().await
 }
 
 fn build_packet<M: ProtobufMessage>(typ: u16, message: &M) -> anyhow::Result<Vec<u8>> {
