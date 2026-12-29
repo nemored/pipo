@@ -93,6 +93,7 @@ pub(crate) struct Mumble {
     nickname: Arc<String>,
     client_cert: Arc<Option<String>>,
     server_cert: Arc<Option<String>>,
+    allow_self_signed_cert: bool,
     comment: Option<String>,
     stream: Option<TlsStream<TcpStream>>,
     channels: HashMap<
@@ -119,6 +120,7 @@ impl Mumble {
         nickname: Arc<String>,
         client_cert: Arc<Option<String>>,
         server_cert: Arc<Option<String>>,
+        allow_self_signed_cert: bool,
         comment: Option<&str>,
         bus_map: &HashMap<String, broadcast::Sender<Message>>,
         channel_mapping: &HashMap<Arc<String>, Arc<String>>,
@@ -151,6 +153,7 @@ impl Mumble {
             nickname,
             client_cert,
             server_cert,
+            allow_self_signed_cert,
             comment,
             stream,
             channels,
@@ -252,6 +255,12 @@ impl Mumble {
             config = ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(MumbleCertVerifier::new(cert)))
+                .with_no_client_auth();
+        } else if self.allow_self_signed_cert {
+            eprintln!("Warning: not verifying the Mumble server's certificate.");
+            config = ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(MumbleCertVerifier::accept_any()))
                 .with_no_client_auth();
         } else {
             config = ClientConfig::builder()

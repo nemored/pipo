@@ -64,6 +64,29 @@ IRC user commands for thread replies:
 - Reply syntax: =>>TOKEN message= or =/reply TOKEN message=.
 - First-seen fallback context in =first_seen= mode includes a one-time hint like =reply with: >>K7F2 <message>=.
 
+** Mumble server certificates
+By default a Mumble server's certificate must be issued by a public certificate authority. Murmur generates a self-signed one unless configured otherwise, and there are two ways to connect to such a server:
+- =server_cert= (preferred): path to a copy of the server's certificate, in DER form. Only that exact certificate is accepted.
+- =allow_self_signed_cert= (default =false=): set to =true= to connect without a copy of the certificate. The certificate is then not verified at all, so any certificate is accepted, including expired ones and ones for other hosts. Traffic is encrypted, but someone who can intercept the connection can impersonate the server and read the password and messages.
+
+If =server_cert= is a path, it applies even when =allow_self_signed_cert= is =true=.
+
+#+BEGIN_SRC json
+{
+  "transport": "Mumble",
+  "server": "mumble.example.com",
+  "password": null,
+  "nickname": "pipo",
+  "client_cert": null,
+  "server_cert": "/etc/pipo/mumble-cert.der",
+  "allow_self_signed_cert": false,
+  "channel_mapping": { "Root": "main" },
+  "voice_channel_mapping": {}
+}
+#+END_SRC
+
+To convert a PEM certificate to DER: =openssl x509 -in cert.pem -outform der -out cert.der=.
+
 ** Continuous deployment
 CI builds a release binary on every push to =main= and, once tests pass, publishes it as a release asset. The =deploy/= directory holds a pull-based deployment for a single Linux host: a script that polls for new builds, verifies and installs them, and rolls back a build that fails to stay up, plus systemd units to run it. See the comments at the top of the files in =deploy/= for setup and details.
 

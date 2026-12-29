@@ -9,15 +9,26 @@ use tokio_rustls::rustls::{
 
 #[derive(Debug)]
 pub struct MumbleCertVerifier {
-    cert: CertificateDer<'static>,
+    /// The only certificate to accept, or `None` to accept any.
+    pinned: Option<CertificateDer<'static>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl MumbleCertVerifier {
     pub fn new(cert: CertificateDer<'static>) -> Self {
+        Self::with_pinned(Some(cert))
+    }
+
+    /// Accept whatever certificate the server shows. The connection is still
+    /// encrypted, but nothing establishes who is at the other end.
+    pub fn accept_any() -> Self {
+        Self::with_pinned(None)
+    }
+
+    fn with_pinned(pinned: Option<CertificateDer<'static>>) -> Self {
         let algorithms = aws_lc_rs::default_provider().signature_verification_algorithms;
 
-        Self { cert, algorithms }
+        Self { pinned, algorithms }
     }
 }
 
@@ -30,7 +41,7 @@ impl ServerCertVerifier for MumbleCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if end_entity == &self.cert {
+        if self.pinned.as_ref().map_or(true, |cert| end_entity == cert) {
             Ok(ServerCertVerified::assertion())
         } else {
             let error = String::from(
@@ -99,6 +110,7 @@ mod tests {
     /// signing with its key, or with someone else's.
     async fn handshake(
         version: &'static SupportedProtocolVersion,
+        pinned: bool,
         right_key: bool,
     ) -> Result<(), String> {
         let Generated { cert, signing_key } =
@@ -120,7 +132,11 @@ mod tests {
             .with_cert_resolver(Arc::new(Unchecked(Arc::new(certified))));
         let client = ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(MumbleCertVerifier::new(cert.der().clone())))
+            .with_custom_certificate_verifier(Arc::new(if pinned {
+                MumbleCertVerifier::new(cert.der().clone())
+            } else {
+                MumbleCertVerifier::accept_any()
+            }))
             .with_no_client_auth();
 
         let (near, far) = tokio::io::duplex(16 * 1024);
@@ -136,14 +152,29 @@ mod tests {
     #[tokio::test]
     async fn the_pinned_certificate_with_its_key_is_accepted() {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-            handshake(version, true).await.unwrap();
+            handshake(version, true, true).await.unwrap();
         }
     }
 
     #[tokio::test]
     async fn the_pinned_certificate_without_its_key_is_refused() {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-            let error = handshake(version, false).await.unwrap_err();
+            let error = handshake(version, true, false).await.unwrap_err();
+            assert!(error.contains("BadSignature"), "{}", error);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_certificate_with_its_key_is_accepted_when_not_pinning() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            handshake(version, false, true).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn any_certificate_without_its_key_is_refused_when_not_pinning() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let error = handshake(version, false, false).await.unwrap_err();
             assert!(error.contains("BadSignature"), "{}", error);
         }
     }

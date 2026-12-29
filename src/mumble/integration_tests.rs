@@ -505,3 +505,37 @@ async fn a_missing_certificate_file_is_an_error() {
 
     assert!(error.contains("Failed to connect"), "{}", error);
 }
+
+#[tokio::test]
+async fn refuses_a_self_signed_certificate_by_default() {
+    let server = Murmur::start().await;
+    let mut fx = fixture(server.addr.clone(), None, None).await;
+
+    let error = format!("{:#}", fx.mumble.connect().await.unwrap_err());
+
+    assert!(error.contains("invalid peer certificate"), "{}", error);
+}
+
+#[tokio::test]
+async fn connects_to_a_self_signed_server_when_allowed() {
+    let server = Murmur::start().await;
+    let mut peer = server.peer("alice").await;
+    let mut fx = fixture(server.addr.clone(), None, None).await;
+    fx.mumble.allow_self_signed_cert = true;
+
+    let _running = Running::start(fx.mumble);
+
+    joined(&mut peer).await;
+}
+
+#[tokio::test]
+async fn a_pinned_certificate_is_still_enforced_when_self_signed_is_allowed() {
+    let server = Murmur::start().await;
+    let other = TestCert::new();
+    let mut fx = fixture(server.addr.clone(), None, Some(other.path_string())).await;
+    fx.mumble.allow_self_signed_cert = true;
+
+    let error = format!("{:#}", fx.mumble.connect().await.unwrap_err());
+
+    assert!(error.contains("does not match certificate"), "{}", error);
+}

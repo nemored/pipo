@@ -95,6 +95,7 @@ async fn channels_mapped_to_unknown_buses_are_dropped() {
         Arc::new("pipo".to_string()),
         Arc::new(None),
         Arc::new(None),
+        false,
         Some("hello"),
         &HashMap::from([("main".to_string(), bus)]),
         &mapping,
