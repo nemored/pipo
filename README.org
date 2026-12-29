@@ -78,8 +78,8 @@ If =server_cert= is a path, it applies even when =allow_self_signed_cert= is =tr
   "password": null,
   "nickname": "pipo",
   "client_cert": null,
-  "server_cert": null,
-  "allow_self_signed_cert": true,
+  "server_cert": "/etc/pipo/mumble-cert.der",
+  "allow_self_signed_cert": false,
   "channel_mapping": { "Root": "main" },
   "voice_channel_mapping": {}
 }
